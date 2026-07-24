@@ -2,21 +2,23 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, Button } from '@tarojs/components';
 import Taro, { useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
 import shareCommonImage from '@/assets/share-common.jpg';
+import ProfileCompletionModal from '@/components/ProfileCompletionModal';
 import SquadCard from '@/components/SquadCard';
 import MinePage from '@/pages/mine';
 import { useFocusRefresh } from '@/hooks/useFocusRefresh';
 import { getHomeApi } from '@/services/squadApi';
-import { ensureAuthenticatedUser, getCurrentUser, hasAuthSession } from '@/services/auth';
-import { cacheCurrentShareTicket, getAccessState, getCachedAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
+import { ensureAuthenticatedUser, getCurrentUser, hasAuthSession, isUserProfileComplete } from '@/services/auth';
+import { cacheCurrentShareTicket, getAccessErrorMessage, getAccessState, getCachedAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
 import { Squad } from '@/types/squad';
 import { sortSquadsSmart } from '@/utils/squad';
+import { showSuccessToast } from '@/utils/toast';
 import styles from './index.module.scss';
 
 type DateFilter = 'all' | 'today' | 'tomorrow';
 const BEIJING_OFFSET = 8 * 60 * 60 * 1000;
 const getBeijingDate = (offsetDays = 0) => new Date(Date.now() + BEIJING_OFFSET + offsetDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-type AccessViewStatus = 'checking' | 'allowed' | 'needAuth' | 'needGroup' | 'disabled';
+type AccessViewStatus = 'checking' | 'allowed' | 'needAuth' | 'waitingBinding' | 'needGroup' | 'disabled';
 type HomeTab = 'lobby' | 'mine';
 const HOME_CACHE_TTL = 5 * 60 * 1000;
 
@@ -31,7 +33,7 @@ const getHomeCacheKey = (openid: string) => `gangwa_home_squads_${openid}`;
 const getCachedHomeSquads = () => {
   if (!hasAuthSession()) return [];
   const accessState = getCachedAccessState();
-  if (accessState.isDisabled || accessState.needsGroupVerify) return [];
+  if (accessState.isDisabled || accessState.needsGroupBinding || accessState.needsGroupVerify) return [];
   const user = getCurrentUser();
   const cached = Taro.getStorageSync<HomeSquadCache>(getHomeCacheKey(user.openid));
   if (!cached || cached.openid !== user.openid || !Array.isArray(cached.squads)) return [];
@@ -57,22 +59,25 @@ const IndexPage: React.FC = () => {
   const [mineRefreshSignal, setMineRefreshSignal] = useState(0);
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
   const { version } = useFocusRefresh();
+  const [profileUser, setProfileUser] = useState(() => getCurrentUser());
   const [squads, setSquads] = useState<Squad[]>(getCachedHomeSquads);
   const [homeRefreshing, setHomeRefreshing] = useState(() => {
     if (!hasAuthSession()) return false;
     const cachedState = getCachedAccessState();
-    return !cachedState.isDisabled && !cachedState.needsGroupVerify;
+    return !cachedState.isDisabled && !cachedState.needsGroupBinding && !cachedState.needsGroupVerify;
   });
   const [accessStatus, setAccessStatus] = useState<AccessViewStatus>(() => {
     if (!hasAuthSession()) return 'needAuth';
     const cachedState = getCachedAccessState();
     if (cachedState.isDisabled) return 'disabled';
+    if (cachedState.needsGroupBinding) return 'waitingBinding';
     return cachedState.needsGroupVerify ? 'needGroup' : 'allowed';
   });
   const [accessMessage, setAccessMessage] = useState(() => {
     if (!hasAuthSession()) return '请先授权微信身份。管理员授权后可直接进入；普通成员需从准入微信群卡片进入完成验证。';
     const cachedState = getCachedAccessState();
     if (cachedState.isDisabled) return '你的使用权限已被管理员移除。如需恢复，请联系群管理员确认。';
+    if (cachedState.needsGroupBinding) return '请等待管理页绑定微信群';
     return cachedState.needsGroupVerify ? '本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。' : '权限正常';
   });
 
@@ -97,6 +102,7 @@ const IndexPage: React.FC = () => {
     const result = await getHomeApi();
     if (!isLatestLoad()) return;
     const items = sortSquadsSmart(result.squads);
+    setProfileUser(result.user);
     setSquads(items);
     saveHomeSquads(items);
     setAccessStatus('allowed');
@@ -108,8 +114,9 @@ const IndexPage: React.FC = () => {
     loadSeqRef.current = loadSeq;
     const isLatestLoad = () => loadSeqRef.current === loadSeq;
     const wasAllowed = accessStatusRef.current === 'allowed';
+    const wasWaitingBinding = accessStatusRef.current === 'waitingBinding';
     setHomeRefreshing(true);
-    if (!wasAllowed) {
+    if (!wasAllowed && !wasWaitingBinding) {
       setAccessStatus('checking');
       setAccessMessage('正在检查微信群准入状态...');
     }
@@ -118,12 +125,6 @@ const IndexPage: React.FC = () => {
         if (!wasAllowed) setSquads([]);
         setAccessStatus('needAuth');
         setAccessMessage('请先授权微信身份，随后从准入微信群卡片进入完成成员验证。');
-        return;
-      }
-
-      const cachedState = getCachedAccessState();
-      if (!cachedState.isDisabled && !cachedState.needsGroupVerify) {
-        await loadHome(isLatestLoad);
         return;
       }
 
@@ -136,14 +137,26 @@ const IndexPage: React.FC = () => {
         return;
       }
 
+      if (state.needsGroupBinding) {
+        clearHomeSquads();
+        setSquads([]);
+        setAccessStatus('waitingBinding');
+        setAccessMessage('请等待管理页绑定微信群');
+        return;
+      }
+
       if (state.needsGroupVerify) {
         try {
           await verifyWechatGroupAccess();
           await loadHome(isLatestLoad);
         } catch (error) {
           if (!wasAllowed) setSquads([]);
+          const message = getAccessErrorMessage(error, '本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。');
           setAccessStatus('needGroup');
-          setAccessMessage('本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。');
+          setAccessMessage(message);
+          if (message.includes('当前微信群不是已绑定微信群')) {
+            Taro.showToast({ title: message, icon: 'none', duration: 3000 });
+          }
         }
         return;
       }
@@ -153,7 +166,12 @@ const IndexPage: React.FC = () => {
       console.error('[Lobby] access check failed', error);
       if (!isLatestLoad()) return;
       const message = error instanceof Error ? error.message : '首页刷新失败';
-      if (message.includes('微信群') || message.includes('群内')) {
+      if (message.includes('请等待管理页绑定微信群')) {
+        clearHomeSquads();
+        setSquads([]);
+        setAccessStatus('waitingBinding');
+        setAccessMessage('请等待管理页绑定微信群');
+      } else if (message.includes('微信群') || message.includes('群内')) {
         clearHomeSquads();
         setSquads([]);
         setAccessStatus('needGroup');
@@ -189,12 +207,12 @@ const IndexPage: React.FC = () => {
   const handleRefresh = async () => {
     if (activeTab === 'mine') {
       setMineRefreshSignal((value) => value + 1);
-      Taro.showToast({ title: '已刷新', icon: 'success' });
+      await showSuccessToast('已刷新');
       return;
     }
 
     await checkAccessAndLoad();
-    Taro.showToast({ title: '已刷新', icon: 'success' });
+    await showSuccessToast('已刷新');
   };
 
   usePullDownRefresh(async () => {
@@ -245,6 +263,14 @@ const IndexPage: React.FC = () => {
     if (tab === 'mine') setHasOpenedMine(true);
     setActiveTab(tab);
   };
+
+  if (accessStatus === 'waitingBinding') {
+    return (
+      <View className={styles.bindingPendingPage}>
+        <Text className={styles.bindingPendingText}>请等待管理页绑定微信群</Text>
+      </View>
+    );
+  }
 
   return (
     <View className={styles.page} data-version={version}>
@@ -318,6 +344,15 @@ const IndexPage: React.FC = () => {
           <Text>我的</Text>
         </View>
       </View>
+
+      <ProfileCompletionModal
+        user={profileUser}
+        visible={canUseLobby && !isUserProfileComplete(profileUser)}
+        onCompleted={(nextUser) => {
+          setProfileUser(nextUser);
+          setMineRefreshSignal((value) => value + 1);
+        }}
+      />
     </View>
   );
 };

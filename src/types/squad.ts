@@ -38,6 +38,8 @@ export interface UserProfile {
   createdSquadIds: number[];
   role?: 'admin' | 'member';
   isRootAdmin?: boolean;
+  isGroupBound?: boolean;
+  groupBoundAt?: number;
   disabled?: boolean;
   disabledAt?: number;
   disabledBy?: string;

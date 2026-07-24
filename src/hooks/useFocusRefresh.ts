@@ -23,7 +23,6 @@ export const useFocusRefresh = () => {
       return;
     }
 
-    if (currentRefreshVersion === lastRefreshVersion.current) return;
     lastRefreshVersion.current = currentRefreshVersion;
     refresh();
   });

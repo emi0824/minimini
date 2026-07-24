@@ -2,11 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, Text, Input, Textarea, Button, Picker } from '@tarojs/components';
 import Taro, { useLoad, usePullDownRefresh, useRouter } from '@tarojs/taro';
 import { getCurrentUser, hasAuthSession } from '@/services/auth';
-import { createSquadApi, getNearbySquadsApi, getSquadByIdApi, updateSquadApi } from '@/services/squadApi';
-import { requestCreateSquadSubscribes, SUBSCRIBE_TEMPLATE_IDS } from '@/services/subscription';
+import { createSquadApi, getNearbySquadsApi, getSquadByIdApi, updateProfileApi, updateSquadApi } from '@/services/squadApi';
+import { requestCreateSquadSubscribes } from '@/services/subscription';
 import { cacheCurrentShareTicket, ensureAuthorizedOrRedirect, getAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
 import { markPagesNeedRefresh } from '@/hooks/useFocusRefresh';
 import { Squad, UserProfile } from '@/types/squad';
+import { showSuccessToastAndWait } from '@/utils/toast';
 import styles from './index.module.scss';
 
 const quickTags = ['接受分差', '不接受分差', '排位车', '匹配车', '晨练车', '必须准时', '不满散车'];
@@ -18,6 +19,8 @@ const getBeijingDate = (offsetDays = 0) => {
   const date = new Date(Date.now() + BEIJING_OFFSET + offsetDays * 24 * 60 * 60 * 1000);
   return date.toISOString().slice(0, 10);
 };
+
+const getBeijingTime = () => new Date(Date.now() + BEIJING_OFFSET).toISOString().slice(11, 16);
 
 const formatDateLabel = (date: string) => date.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$1年$2月$3日');
 const timeColumns = [
@@ -38,8 +41,8 @@ const CreatePage: React.FC = () => {
   const editSquadId = Number(router.params.editId || 0);
   const isEditMode = Number.isInteger(editSquadId) && editSquadId > 0;
   const [profile, setProfile] = useState<UserProfile>(() => getCurrentUser());
-  const nickname = profile.nickname === '未命名成员' ? '' : profile.nickname;
-  const gameId = profile.gameId || '';
+  const [nickname, setNickname] = useState(() => profile.nickname === '未命名成员' ? '' : profile.nickname);
+  const [gameId, setGameId] = useState(() => profile.gameId || '');
   const [departDate, setDepartDate] = useState(() => getBeijingDate());
   const [departTime, setDepartTime] = useState('');
   const [title, setTitle] = useState('');
@@ -48,10 +51,16 @@ const CreatePage: React.FC = () => {
   const [note, setNote] = useState(DEFAULT_SQUAD_NOTE);
   const [accessChecking, setAccessChecking] = useState(() => hasAuthSession());
   const [accessMessage, setAccessMessage] = useState('正在检查微信群准入状态...');
+  const [isWaitingForGroupBinding, setIsWaitingForGroupBinding] = useState(false);
   const [editingSquadLoaded, setEditingSquadLoaded] = useState(!isEditMode);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const submitLockRef = useRef(false);
-  const timePickerValue = useMemo(() => getTimePickerValue(departTime || '00:00'), [departTime]);
+  const timePickerValue = useMemo(() => getTimePickerValue(departTime || getBeijingTime()), [departTime]);
+
+  useEffect(() => {
+    setNickname(profile.nickname === '未命名成员' ? '' : profile.nickname);
+    setGameId(profile.gameId || '');
+  }, [profile.gameId, profile.nickname]);
 
   useLoad((options) => {
     Taro.showShareMenu({ withShareTicket: true }).catch(() => undefined);
@@ -76,6 +85,12 @@ const CreatePage: React.FC = () => {
         setProfile(state.user);
         if (state.isDisabled) {
           setAccessMessage(state.message);
+          setAccessChecking(false);
+          return;
+        }
+        if (state.needsGroupBinding) {
+          setIsWaitingForGroupBinding(true);
+          setAccessMessage('请等待管理页绑定微信群');
           setAccessChecking(false);
           return;
         }
@@ -141,14 +156,16 @@ const CreatePage: React.FC = () => {
 
   const handleSubmit = async () => {
     if (submitLockRef.current) return;
+    const finalNickname = nickname.trim();
+    const finalGameId = gameId.trim();
     const finalTitle = title.trim();
     const finalNote = note.trim() || '无备注';
-    if (!nickname.trim()) {
-      Taro.showToast({ title: '请先到我的页设置昵称', icon: 'none' });
+    if (!finalNickname) {
+      Taro.showToast({ title: '请填写发起人昵称', icon: 'none' });
       return;
     }
-    if (!gameId.trim()) {
-      Taro.showToast({ title: '请先到我的页填写游戏ID', icon: 'none' });
+    if (!finalGameId) {
+      Taro.showToast({ title: '请填写游戏ID', icon: 'none' });
       return;
     }
     if (!departDate) {
@@ -184,8 +201,11 @@ const CreatePage: React.FC = () => {
     setIsSubmitting(true);
     try {
       if (!await ensureAuthorizedOrRedirect()) return;
+      if (finalNickname !== profile.nickname || finalGameId !== (profile.gameId || '')) {
+        const nextProfile = await updateProfileApi(finalNickname, finalGameId);
+        setProfile(nextProfile);
+      }
       let subscriptionTemplateIds: string[] = [];
-      let hasDepartReminderSubscription = true;
       if (!isEditMode) {
         let nearby: Squad[] = [];
         let hasConfirmedCreation = false;
@@ -221,7 +241,6 @@ const CreatePage: React.FC = () => {
         }
         const subscriptionResult = await requestCreateSquadSubscribes();
         subscriptionTemplateIds = subscriptionResult.accepted;
-        hasDepartReminderSubscription = subscriptionResult.accepted.includes(SUBSCRIBE_TEMPLATE_IDS.squadStatusChanged);
       }
       const input = {
         title: finalTitle,
@@ -237,22 +256,8 @@ const CreatePage: React.FC = () => {
         : await createSquadApi(input);
       console.info(isEditMode ? '[Create] updated squad' : '[Create] created squad', { id: squad.id });
       markPagesNeedRefresh();
-      if (!isEditMode && !hasDepartReminderSubscription) {
-        try {
-          await Taro.showModal({
-            title: '车队已创建',
-            content: '你未授权发车消息提醒，将无法收到本车队的发车前提醒。',
-            showCancel: false,
-            confirmText: '知道了'
-          });
-        } catch (error) {
-          console.warn('[Create] subscription notice skipped', error);
-          Taro.showToast({ title: '车队已创建，未开启发车提醒', icon: 'none' });
-        }
-      } else {
-        Taro.showToast({ title: isEditMode ? '车队已重新发布' : '车队已创建', icon: 'success' });
-      }
-      setTimeout(() => Taro.redirectTo({ url: isEditMode ? '/pages/index/index' : `/pages/detail/index?id=${squad.id}` }), 500);
+      await showSuccessToastAndWait(isEditMode ? '保存成功' : '创建成功');
+      Taro.redirectTo({ url: isEditMode ? '/pages/index/index' : `/pages/detail/index?id=${squad.id}` });
     } catch (error) {
       console.error('[Create] create failed', error);
       Taro.showToast({ title: error instanceof Error ? error.message : (isEditMode ? '重新发布失败' : '创建失败'), icon: 'none' });
@@ -261,6 +266,14 @@ const CreatePage: React.FC = () => {
       setIsSubmitting(false);
     }
   };
+
+  if (isWaitingForGroupBinding) {
+    return (
+      <View className={styles.bindingPendingPage}>
+        <Text className={styles.bindingPendingText}>请等待管理页绑定微信群</Text>
+      </View>
+    );
+  }
 
   return (
     <View className={styles.page}>
@@ -275,12 +288,12 @@ const CreatePage: React.FC = () => {
         <View className={styles.compactGrid}>
           <View className={styles.field}>
             <Text className={styles.label}>发起人昵称<Text className={styles.requiredMark}>*</Text></Text>
-            <View className={styles.readonlyInput}>{nickname || '未设置'}</View>
+            <Input className={styles.input} maxlength={20} placeholder='填写群内常用昵称' placeholderClass={styles.placeholder} value={nickname} onInput={(event) => setNickname(String(event.detail.value))} />
           </View>
 
           <View className={styles.field}>
             <Text className={styles.label}>游戏ID<Text className={styles.requiredMark}>*</Text></Text>
-            <View className={styles.readonlyInput}>{gameId || '未填写'}</View>
+            <Input className={styles.input} maxlength={40} placeholder='填写完整游戏ID' placeholderClass={styles.placeholder} value={gameId} onInput={(event) => setGameId(String(event.detail.value))} />
           </View>
         </View>
 

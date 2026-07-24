@@ -104,7 +104,15 @@ export const updateSquadApi = async (squadId: number, input: CreateSquadInput): 
 export const joinSquadApi = async (squadId: number, input: JoinSquadInput): Promise<Squad> => {
   if (isRemoteApiEnabled()) {
     await ensureActiveAccess();
-    return joinRemoteSquad(squadId, input);
+    const squad = await joinRemoteSquad(squadId, input);
+    const currentUser = getCurrentUser();
+    saveUserProfile({
+      ...currentUser,
+      nickname: input.nickname.trim(),
+      gameId: input.gameId.trim(),
+      joinedSquadIds: Array.from(new Set([...(currentUser.joinedSquadIds || []), squadId]))
+    });
+    return squad;
   }
   const user = updateProfile({ nickname: input.nickname.trim(), gameId: input.gameId.trim() });
   syncNicknameInSquads(user.openid, user.nickname, user.gameId);

@@ -16,6 +16,10 @@ export const getAuthToken = () => Taro.getStorageSync<string>(TOKEN_KEY) || '';
 
 export const hasAuthSession = () => Boolean(getAuthToken());
 
+export const isUserProfileComplete = (user: UserProfile) => (
+  Boolean(user.nickname?.trim() && user.nickname !== '未命名成员' && user.gameId?.trim())
+);
+
 export const saveUserProfile = (user: UserProfile) => {
   Taro.setStorageSync(USER_KEY, user);
   return user;

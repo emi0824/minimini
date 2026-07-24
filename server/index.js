@@ -5,7 +5,19 @@ const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
 const { writeFileAtomic } = require('./persistence');
-const { SUBSCRIBE_STATUS_PHRASES, isNearbyRecruitingSquad } = require('./rules');
+const {
+  SUBSCRIBE_STATUS_PHRASES,
+  buildSquadFullMessage,
+  clearGroupScopedData,
+  isNearbyRecruitingSquad,
+  isValidGroupVerification,
+  shouldNotifySquadFull
+} = require('./rules');
+const {
+  addSubscriptionGrants,
+  consumeSubscriptionGrant,
+  hasSubscriptionGrant
+} = require('./subscription-grants');
 
 const PORT = Number(process.env.PORT || 3000);
 const PROXY_TARGET = process.env.PROXY_TARGET;
@@ -248,11 +260,11 @@ const writeData = (data) => {
 
 let writeQueue = Promise.resolve();
 
-const withWriteLock = async (handler) => {
+const withWriteLock = async (handler, { shouldWrite = () => true } = {}) => {
   const task = writeQueue.then(async () => {
     const data = readData();
     const result = await handler(data);
-    writeData(data);
+    if (shouldWrite(result)) writeData(data);
     return result;
   });
   writeQueue = task.catch(() => undefined);
@@ -311,18 +323,32 @@ const wxRequest = (url, payload) => new Promise((resolve, reject) => {
 });
 
 let accessTokenCache = { token: '', expiresAt: 0 };
+let accessTokenRequest = null;
 
 const getWechatAccessToken = async () => {
   if (!process.env.WECHAT_APP_ID || !process.env.WECHAT_APP_SECRET) throw new Error('微信接口配置缺失');
   if (accessTokenCache.token && Date.now() < accessTokenCache.expiresAt) return accessTokenCache.token;
-  const url = new URL('https://api.weixin.qq.com/cgi-bin/token');
-  url.searchParams.set('grant_type', 'client_credential');
-  url.searchParams.set('appid', process.env.WECHAT_APP_ID);
-  url.searchParams.set('secret', process.env.WECHAT_APP_SECRET);
-  const result = await wxRequest(url);
-  if (!result.access_token) throw new Error(result.errmsg || '获取微信 access_token 失败');
-  accessTokenCache = { token: result.access_token, expiresAt: Date.now() + Math.max(Number(result.expires_in || 7200) - 300, 60) * 1000 };
-  return accessTokenCache.token;
+  if (accessTokenRequest) return accessTokenRequest;
+
+  accessTokenRequest = (async () => {
+    const url = new URL('https://api.weixin.qq.com/cgi-bin/token');
+    url.searchParams.set('grant_type', 'client_credential');
+    url.searchParams.set('appid', process.env.WECHAT_APP_ID);
+    url.searchParams.set('secret', process.env.WECHAT_APP_SECRET);
+    const result = await wxRequest(url);
+    if (!result.access_token) throw new Error(result.errmsg || '获取微信 access_token 失败');
+    accessTokenCache = {
+      token: result.access_token,
+      expiresAt: Date.now() + Math.max(Number(result.expires_in || 7200) - 300, 60) * 1000
+    };
+    return accessTokenCache.token;
+  })();
+
+  try {
+    return await accessTokenRequest;
+  } finally {
+    accessTokenRequest = null;
+  }
 };
 
 const code2Session = async (code) => {
@@ -522,20 +548,11 @@ const getOrCreateUser = (data, userOpenid, userNickname = '未命名成员') => 
 
 const findSquad = (data, squadId) => data.squads.find((item) => item.id === squadId);
 const getAllowedGroupOpenGid = (data) => process.env.ALLOWED_GROUP_OPEN_GID || data.settings?.allowedGroupOpenGid || '';
-const clearGroupAccessData = (data) => {
-  delete data.settings.allowedGroupOpenGid;
-  delete data.settings.allowedGroupBoundAt;
-  delete data.settings.allowedGroupBoundBy;
-  data.squads = [];
-  data.users = data.users.filter((user) => isAdmin(user)).map((user) => {
-    const { groupOpenGid, groupVerified, groupVerifiedAt, subscribedTemplateIds, subscriptionGrants, ...rest } = user;
-    return {
-      ...rest,
-      joinedSquadIds: [],
-      createdSquadIds: []
-    };
-  });
-};
+const publicUserWithAccess = (data, user) => ({
+  ...publicUser(user),
+  isGroupBound: Boolean(getAllowedGroupOpenGid(data)),
+  groupBoundAt: Number(data.settings?.allowedGroupBoundAt || 0)
+});
 const getGroupBindingState = (data) => {
   const allowedGroupOpenGid = getAllowedGroupOpenGid(data);
   return {
@@ -552,16 +569,22 @@ const isAdmin = (userOrOpenid) => {
 
 const isGroupVerified = (data, user) => {
   const allowedGroupOpenGid = getAllowedGroupOpenGid(data);
-  if (isAdmin(user)) return true;
-  if (!allowedGroupOpenGid) return false;
-  if (user.groupOpenGid !== allowedGroupOpenGid || user.groupVerified !== true) return false;
-  return Date.now() - Number(user.groupVerifiedAt || 0) <= GROUP_VERIFY_TTL;
+  return isValidGroupVerification({
+    isRootAdmin: adminOpenids.has(user.openid),
+    allowedGroupOpenGid,
+    allowedGroupBoundAt: data.settings?.allowedGroupBoundAt,
+    groupOpenGid: user.groupOpenGid,
+    groupVerified: user.groupVerified,
+    groupVerifiedAt: user.groupVerifiedAt,
+    now: Date.now(),
+    ttl: GROUP_VERIFY_TTL
+  });
 };
 
 const requireActiveUser = (req, data, { requireGroup = true } = {}) => {
   const user = getOrCreateUser(data, getAuthOpenid(req));
   if (user.disabled) throw Object.assign(new Error(user.disabledReason || '账号已被管理员禁用'), { status: 403 });
-  if (requireGroup && !getAllowedGroupOpenGid(data) && !isAdmin(user)) throw Object.assign(new Error('管理员尚未绑定准入微信群'), { status: 403 });
+  if (requireGroup && !getAllowedGroupOpenGid(data) && !adminOpenids.has(user.openid)) throw Object.assign(new Error('请等待管理页绑定微信群'), { status: 403 });
   if (requireGroup && !isGroupVerified(data, user)) throw Object.assign(new Error('请从指定微信群进入完成准入验证'), { status: 403 });
   return user;
 };
@@ -569,6 +592,8 @@ const requireActiveUser = (req, data, { requireGroup = true } = {}) => {
 const requireAdmin = (req, data) => {
   const user = requireActiveUser(req, data, { requireGroup: false });
   if (!isAdmin(user)) throw Object.assign(new Error('需要管理员权限'), { status: 403 });
+  if (!getAllowedGroupOpenGid(data) && !adminOpenids.has(user.openid)) throw Object.assign(new Error('请等待管理页绑定微信群'), { status: 403 });
+  if (!adminOpenids.has(user.openid) && !isGroupVerified(data, user)) throw Object.assign(new Error('请从指定微信群进入完成准入验证'), { status: 403 });
   return user;
 };
 
@@ -606,65 +631,76 @@ const getNicknameFromSquads = (data, userOpenid) => {
 
 const hasSubscription = (data, userOpenid, templateId, squadId) => {
   const user = data.users.find((item) => item.openid === userOpenid);
-  return Array.isArray(user?.subscriptionGrants)
-    && user.subscriptionGrants.some((grant) => grant.templateId === templateId && grant.squadId === squadId);
-};
-
-const addSubscriptionGrants = (user, templateIds, squadId) => {
-  const acceptedTemplateIds = Array.isArray(templateIds)
-    ? templateIds.filter((templateId) => SUBSCRIBE_TEMPLATE_ID_SET.has(templateId))
-    : [];
-  user.subscriptionGrants = Array.isArray(user.subscriptionGrants) ? user.subscriptionGrants : [];
-  acceptedTemplateIds.forEach((templateId) => {
-    user.subscriptionGrants.push({ templateId, squadId, grantedAt: Date.now() });
-  });
+  return hasSubscriptionGrant(user, templateId, squadId);
 };
 
 const removeSubscription = async (userOpenid, templateId, squadId) => withWriteLock((data) => {
   const user = data.users.find((item) => item.openid === userOpenid);
-  if (!Array.isArray(user?.subscriptionGrants)) return;
-  const grantIndex = user.subscriptionGrants.findIndex((grant) => grant.templateId === templateId && grant.squadId === squadId);
-  if (grantIndex >= 0) user.subscriptionGrants.splice(grantIndex, 1);
+  consumeSubscriptionGrant(user, templateId, squadId);
 });
 
 const sendSubscribeMessage = async ({ dataSnapshot, touser, templateId, squadId, page, data }) => {
-  try {
-    if (!touser || !templateId) return 'skipped';
-    if (!hasSubscription(dataSnapshot, touser, templateId, squadId)) return 'skipped';
-    if (String(touser).startsWith('guest_') || String(touser).startsWith('mock_')) return 'skipped';
-    const accessToken = await getWechatAccessToken();
-    const url = new URL('https://api.weixin.qq.com/cgi-bin/message/subscribe/send');
-    url.searchParams.set('access_token', accessToken);
-    const result = await wxRequest(url, { touser, template_id: templateId, page, data });
-    if (result.errcode) {
-      console.warn('[Subscribe] send failed', { errcode: result.errcode, errmsg: result.errmsg, templateId, squadId });
+  if (!touser || !templateId) return 'skipped';
+  if (!hasSubscription(dataSnapshot, touser, templateId, squadId)) return 'skipped';
+  if (String(touser).startsWith('guest_') || String(touser).startsWith('mock_')) return 'skipped';
+
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      const accessToken = await getWechatAccessToken();
+      const url = new URL('https://api.weixin.qq.com/cgi-bin/message/subscribe/send');
+      url.searchParams.set('access_token', accessToken);
+      const result = await wxRequest(url, { touser, template_id: templateId, page, data });
+      if (!result.errcode) {
+        await removeSubscription(touser, templateId, squadId);
+        console.info('[Subscribe] sent', { templateId, squadId });
+        return 'sent';
+      }
+
+      console.warn('[Subscribe] send failed', {
+        errcode: result.errcode,
+        errmsg: result.errmsg,
+        templateId,
+        squadId,
+        attempt
+      });
       if (result.errcode === 43101) {
         await removeSubscription(touser, templateId, squadId);
         return 'skipped';
       }
-      if ([40001, 40014, 42001].includes(result.errcode)) accessTokenCache = { token: '', expiresAt: 0 };
+      if (result.errcode === 47003) return 'invalid';
+      if ([40001, 40014, 42001].includes(result.errcode) && attempt === 1) {
+        accessTokenCache = { token: '', expiresAt: 0 };
+        continue;
+      }
       return 'retry';
-    } else {
-      await removeSubscription(touser, templateId, squadId);
-      return 'sent';
+    } catch (error) {
+      console.warn('[Subscribe] send skipped', {
+        message: error.message || error,
+        templateId,
+        squadId,
+        attempt
+      });
+      if (attempt === 2) return 'retry';
     }
-  } catch (error) {
-    console.warn('[Subscribe] send skipped', error.message || error);
-    return 'retry';
   }
+
+  return 'retry';
 };
 
-const notifyMemberChanged = (dataSnapshot, squad, operatorNickname, actionText) => sendSubscribeMessage({
-  dataSnapshot,
-  touser: squad.creatorOpenid,
-  templateId: SUBSCRIBE_TEMPLATE_IDS.squadMemberChanged,
-  squadId: squad.id,
-  page: `/pages/detail/index?id=${squad.id}`,
-  data: {
-    thing78: { value: `${squad.passengers.length}/${squad.capacity}`.slice(0, 20) },
-    thing63: { value: `${operatorNickname}${actionText}`.slice(0, 20) }
-  }
-});
+const notifySquadFull = (dataSnapshot, userOpenid, squad) => {
+  const message = buildSquadFullMessage(squad);
+  return sendSubscribeMessage({
+    dataSnapshot,
+    touser: userOpenid,
+    templateId: SUBSCRIBE_TEMPLATE_IDS.squadMemberChanged,
+    squadId: squad.id,
+    page: `/pages/detail/index?id=${squad.id}`,
+    data: {
+      thing78: { value: message.participantCount },
+      thing63: { value: message.passengerNames }
+    }
+  });
+};
 
 const notifyStatusChanged = (dataSnapshot, userOpenid, squad, thing) => sendSubscribeMessage({
   dataSnapshot,
@@ -711,7 +747,7 @@ const runScheduledMaintenance = async () => {
       });
     });
     return { reminders, dataSnapshot: JSON.parse(JSON.stringify(data)) };
-  });
+  }, { shouldWrite: ({ reminders }) => reminders.length > 0 });
 
   await Promise.all(jobs.reminders.map(async ({ squad, recipients }) => {
     const results = await Promise.all(recipients.map((userOpenid) => notifyDepartReminder(jobs.dataSnapshot, userOpenid, squad)));
@@ -736,7 +772,7 @@ const loginResponse = async (userOpenid, userNickname, sessionKey, userGameId = 
   }
   delete user.sessionKey;
   if (sessionKey) sessionKeyCache.set(user.openid, { sessionKey, expiresAt: Date.now() + TOKEN_TTL });
-  return { token: createToken(user.openid), user: publicUser(user) };
+  return { token: createToken(user.openid), user: publicUserWithAccess(data, user) };
 });
 
 const server = http.createServer(async (req, res) => {
@@ -763,7 +799,7 @@ const server = http.createServer(async (req, res) => {
       const data = readData();
       const user = requireActiveUser(req, data);
       ok(res, {
-        user: publicUser(user),
+        user: publicUserWithAccess(data, user),
         squads: sortSquadsSmart(data.squads).map((squad) => publicSquad(squad, user.openid))
       });
       return;
@@ -787,7 +823,7 @@ const server = http.createServer(async (req, res) => {
 
     if (pathname === '/api/users/me' && req.method === 'GET') {
       const data = readData();
-      ok(res, publicUser(requireActiveUser(req, data, { requireGroup: false })));
+      ok(res, publicUserWithAccess(data, requireActiveUser(req, data, { requireGroup: false })));
       return;
     }
 
@@ -801,7 +837,7 @@ const server = http.createServer(async (req, res) => {
         current.nickname = nextNickname;
         current.gameId = nextGameId;
         syncUserProfileInSquads(data, current.openid, nextNickname, nextGameId);
-        return publicUser(current);
+        return publicUserWithAccess(data, current);
       });
       ok(res, user);
       return;
@@ -816,11 +852,12 @@ const server = http.createServer(async (req, res) => {
         if (!session || Date.now() > session.expiresAt) throw Object.assign(new Error('请重新登录后验证微信群'), { status: 400 });
         const groupOpenGid = decryptWechatData(session.sessionKey, text(body.encryptedData, '群加密数据', 4096), text(body.iv, '群加密向量', 256));
         const allowedGroupOpenGid = getAllowedGroupOpenGid(data);
+        if (!allowedGroupOpenGid) throw Object.assign(new Error('请等待管理页绑定微信群'), { status: 403 });
         if (allowedGroupOpenGid && groupOpenGid !== allowedGroupOpenGid) throw Object.assign(new Error('不在允许的微信群内'), { status: 403 });
         user.groupOpenGid = groupOpenGid;
         user.groupVerified = true;
         user.groupVerifiedAt = Date.now();
-        return { user: publicUser(user), groupOpenGid };
+        return { user: publicUserWithAccess(data, user), groupOpenGid };
       });
       ok(res, result);
       return;
@@ -882,7 +919,7 @@ const server = http.createServer(async (req, res) => {
       checkRateLimit(req, 'admin-write', 60, 60 * 1000);
       const body = await parseBody(req);
       const result = await withWriteLock((data) => {
-        const admin = requireAdmin(req, data);
+        const admin = requireRootAdmin(req, data);
         if (getAllowedGroupOpenGid(data)) throw Object.assign(new Error('已绑定准入微信群，请先解绑后再绑定'), { status: 400 });
         const session = sessionKeyCache.get(admin.openid);
         if (!session || Date.now() > session.expiresAt) throw Object.assign(new Error('请重新登录后绑定微信群'), { status: 400 });
@@ -903,9 +940,10 @@ const server = http.createServer(async (req, res) => {
       checkRateLimit(req, 'admin-write', 60, 60 * 1000);
       const result = await withWriteLock((data) => {
         requireRootAdmin(req, data);
-        clearGroupAccessData(data);
+        clearGroupScopedData(data, isAdmin);
         return getGroupBindingState(data);
       });
+      sessionKeyCache.clear();
       ok(res, result);
       return;
     }
@@ -977,7 +1015,7 @@ const server = http.createServer(async (req, res) => {
         data.squads.unshift(nextSquad);
         user.createdSquadIds = Array.from(new Set([...(user.createdSquadIds || []), id]));
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), id]));
-        addSubscriptionGrants(user, requestedSubscriptionTemplateIds, id);
+        addSubscriptionGrants(user, requestedSubscriptionTemplateIds, id, SUBSCRIBE_TEMPLATE_ID_SET);
         return { squad: nextSquad, viewerOpenid: user.openid };
       });
       ok(res, publicSquad(squad, viewerOpenid));
@@ -1065,23 +1103,38 @@ const server = http.createServer(async (req, res) => {
       const userNote = text(body.note || '', '备注', 80, { required: false });
       const requestedSubscriptionTemplateIds = subscriptionTemplateIds(
         body.subscriptionTemplateIds,
-        new Set([SUBSCRIBE_TEMPLATE_IDS.squadStatusChanged])
+        SUBSCRIBE_TEMPLATE_ID_SET
       );
-      const { squad, dataSnapshot, operatorNickname, viewerOpenid } = await withWriteLock((data) => {
+      const { squad, becameFull, dataSnapshot, viewerOpenid } = await withWriteLock((data) => {
         const user = requireActiveUser(req, data);
         const nextSquad = findSquad(data, Number(joinMatch[1]));
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
         if (nextSquad.passengers.some((item) => item.openid === user.openid)) throw Object.assign(new Error('你已在车队中'), { status: 400 });
         if (isSquadDeparted(nextSquad)) throw Object.assign(new Error('车队已发车，不支持加入'), { status: 400 });
+        const previousPassengerCount = nextSquad.passengers.length;
         user.nickname = nextNickname;
         user.gameId = nextGameId;
         syncUserProfileInSquads(data, user.openid, nextNickname, nextGameId);
         nextSquad.passengers.push({ id: Date.now(), openid: user.openid, nickname: nextNickname, gameId: nextGameId, role: userRole, note: userNote || undefined });
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), nextSquad.id]));
-        addSubscriptionGrants(user, requestedSubscriptionTemplateIds, nextSquad.id);
-        return { squad: normalizeSquad(nextSquad), dataSnapshot: JSON.parse(JSON.stringify(data)), operatorNickname: nextNickname, viewerOpenid: user.openid };
+        addSubscriptionGrants(user, requestedSubscriptionTemplateIds, nextSquad.id, SUBSCRIBE_TEMPLATE_ID_SET);
+        return {
+          squad: normalizeSquad(nextSquad),
+          becameFull: shouldNotifySquadFull({
+            previousCount: previousPassengerCount,
+            nextCount: nextSquad.passengers.length,
+            capacity: nextSquad.capacity
+          }),
+          dataSnapshot: JSON.parse(JSON.stringify(data)),
+          viewerOpenid: user.openid
+        };
       });
-      notifyMemberChanged(dataSnapshot, squad, operatorNickname, '加入车队');
+      if (becameFull) {
+        const recipients = Array.from(new Set(squad.passengers.map((passenger) => passenger.openid).filter(Boolean)));
+        recipients.forEach((userOpenid) => {
+          notifySquadFull(dataSnapshot, userOpenid, squad);
+        });
+      }
       ok(res, publicSquad(squad, viewerOpenid));
       return;
     }
@@ -1089,7 +1142,7 @@ const server = http.createServer(async (req, res) => {
     const leaveMatch = pathname.match(/^\/api\/squads\/(\d+)\/leave$/);
     if (leaveMatch && req.method === 'POST') {
       checkRateLimit(req, 'write', 30, 60 * 1000);
-      const { squad, dataSnapshot, operatorNickname, viewerOpenid } = await withWriteLock((data) => {
+      const { squad, viewerOpenid } = await withWriteLock((data) => {
         const user = requireActiveUser(req, data);
         const nextSquad = findSquad(data, Number(leaveMatch[1]));
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
@@ -1100,9 +1153,8 @@ const server = http.createServer(async (req, res) => {
         nextSquad.passengers = nextSquad.passengers.filter((item) => item.openid !== user.openid);
         user.joinedSquadIds = (user.joinedSquadIds || []).filter((id) => id !== nextSquad.id);
         user.subscriptionGrants = (user.subscriptionGrants || []).filter((grant) => grant.squadId !== nextSquad.id);
-        return { squad: normalizeSquad(nextSquad), dataSnapshot: JSON.parse(JSON.stringify(data)), operatorNickname: passenger.nickname, viewerOpenid: user.openid };
+        return { squad: normalizeSquad(nextSquad), viewerOpenid: user.openid };
       });
-      notifyMemberChanged(dataSnapshot, squad, operatorNickname, '退出车队');
       ok(res, publicSquad(squad, viewerOpenid));
       return;
     }

@@ -3,27 +3,30 @@ import { View, Text, Button, Input, Textarea } from '@tarojs/components';
 import Taro, { useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
 import shareCardImage from '@/assets/share-card.jpg';
 import shareCommonImage from '@/assets/share-common.jpg';
+import ProfileCompletionModal from '@/components/ProfileCompletionModal';
 import StatusPill from '@/components/StatusPill';
-import { ensureAuthenticatedUser, getCurrentUser, hasAuthSession } from '@/services/auth';
+import { ensureAuthenticatedUser, getCurrentUser, hasAuthSession, isUserProfileComplete } from '@/services/auth';
 import { dismissSquadApi, getSquadByIdApi, joinSquadApi, leaveSquadApi, updatePassengerInfoApi } from '@/services/squadApi';
 import { requestJoinSquadSubscribe } from '@/services/subscription';
 import { cacheCurrentShareTicket, ensureAuthorizedOrRedirect, getAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
-import { markPagesNeedRefresh } from '@/hooks/useFocusRefresh';
+import { markPagesNeedRefresh, useFocusRefresh } from '@/hooks/useFocusRefresh';
 import { Squad } from '@/types/squad';
 import { formatMonthDay } from '@/utils/date';
 import { formatSquadStatusText } from '@/utils/squadText';
+import { showSuccessToast, showSuccessToastAndWait } from '@/utils/toast';
 import styles from './index.module.scss';
 
 const DetailPage: React.FC = () => {
   const router = useRouter();
   const squadId = Number(router.params.id || 1);
-  const routeShareTicket = String(router.params.shareTicket || '');
-  const [version, setVersion] = useState(0);
+  const { version } = useFocusRefresh();
   const [squad, setSquad] = useState<Squad | undefined>();
   const [isLoadingSquad, setIsLoadingSquad] = useState(true);
   const [loadError, setLoadError] = useState('');
+  const [isWaitingForGroupBinding, setIsWaitingForGroupBinding] = useState(false);
   const shareSquadRef = useRef<Squad | undefined>();
-  const user = getCurrentUser();
+  const [profileUser, setProfileUser] = useState(() => getCurrentUser());
+  const user = profileUser;
   const [nickname, setNickname] = useState(user.nickname === '未命名成员' ? '' : user.nickname);
   const [gameId, setGameId] = useState(user.gameId || '');
   const [role, setRole] = useState('');
@@ -42,8 +45,9 @@ const DetailPage: React.FC = () => {
   const verifyAccessAndLoadSquad = useCallback(async () => {
     setIsLoadingSquad(true);
     setLoadError('');
+    setIsWaitingForGroupBinding(false);
     try {
-      cacheCurrentShareTicket(routeShareTicket);
+      cacheCurrentShareTicket();
       if (!hasAuthSession()) {
         setLoadError('请先授权微信身份后加载车队。');
         return;
@@ -54,7 +58,16 @@ const DetailPage: React.FC = () => {
         setLoadError(state.message);
         return;
       }
-      if (state.needsGroupVerify) await verifyWechatGroupAccess(routeShareTicket);
+      if (state.needsGroupBinding) {
+        setIsWaitingForGroupBinding(true);
+        return;
+      }
+      let accessUser = state.user;
+      if (state.needsGroupVerify) {
+        const result = await verifyWechatGroupAccess();
+        accessUser = result.user;
+      }
+      setProfileUser(accessUser);
 
       const nextSquad = await getSquadByIdApi(squadId);
       shareSquadRef.current = nextSquad;
@@ -65,7 +78,7 @@ const DetailPage: React.FC = () => {
     } finally {
       setIsLoadingSquad(false);
     }
-  }, [routeShareTicket, squadId]);
+  }, [squadId]);
 
   useEffect(() => {
     verifyAccessAndLoadSquad();
@@ -81,8 +94,9 @@ const DetailPage: React.FC = () => {
 
   const handleAuthorizeAndLoad = async () => {
     try {
-      cacheCurrentShareTicket(routeShareTicket);
-      await ensureAuthenticatedUser();
+      cacheCurrentShareTicket();
+      const nextUser = await ensureAuthenticatedUser();
+      setProfileUser(nextUser);
       await verifyAccessAndLoadSquad();
     } catch (error) {
       Taro.showToast({ title: error instanceof Error ? error.message : '授权失败', icon: 'none' });
@@ -93,7 +107,9 @@ const DetailPage: React.FC = () => {
     const shareSquad = shareSquadRef.current || squad;
     if (options.from === 'button') {
       return {
-        title: shareSquad ? `${shareSquad.departTime} ${shareSquad.title}` : '港瓦夕阳红车队集合',
+        title: shareSquad
+          ? [formatMonthDay(shareSquad.departDate), shareSquad.departTime, shareSquad.title].filter(Boolean).join(' ')
+          : '港瓦夕阳红车队集合',
         path: `/pages/detail/index?id=${shareSquad?.id || squadId}`,
         imageUrl: shareCardImage
       };
@@ -105,6 +121,14 @@ const DetailPage: React.FC = () => {
       imageUrl: shareCommonImage
     };
   });
+
+  if (isWaitingForGroupBinding) {
+    return (
+      <View className={styles.bindingPendingPage}>
+        <Text className={styles.bindingPendingText}>请等待管理页绑定微信群</Text>
+      </View>
+    );
+  }
 
   if (!squad) {
     return (
@@ -128,7 +152,6 @@ const DetailPage: React.FC = () => {
   const myPassenger = squad.passengers.find((item) => item.isSelf || item.openid === user.openid);
   const hasJoinedMembers = squad.passengers.length > 1;
   const isDeparted = squad.status === 'departed';
-  const forceRefresh = () => setVersion((value) => value + 1);
 
   const handleJoin = async () => {
     if (!await ensureAuthorizedOrRedirect()) return;
@@ -144,7 +167,7 @@ const DetailPage: React.FC = () => {
         return;
       }
       const subscriptionResult = await requestJoinSquadSubscribe();
-      await joinSquadApi(squad.id, {
+      const joinedSquad = await joinSquadApi(squad.id, {
         nickname: finalNickname,
         gameId: finalGameId,
         role: role.trim(),
@@ -153,22 +176,10 @@ const DetailPage: React.FC = () => {
       });
       setNickname(finalNickname);
       setGameId(finalGameId);
-      if (subscriptionResult.accepted.length > 0) {
-        Taro.showToast({ title: '已加入并订阅一次提醒', icon: 'success' });
-      } else {
-        try {
-          await Taro.showModal({
-            title: '已加入车队',
-            content: '你未授权消息提醒，将无法收到本车队的发车前提醒。',
-            showCancel: false,
-            confirmText: '知道了'
-          });
-        } catch (error) {
-          console.warn('[Detail] subscription notice skipped', error);
-          Taro.showToast({ title: '已加入，未开启发车提醒', icon: 'none' });
-        }
-      }
-      forceRefresh();
+      setProfileUser(getCurrentUser());
+      shareSquadRef.current = joinedSquad;
+      setSquad(joinedSquad);
+      await showSuccessToast('已加入车队');
     } catch (error) {
       console.error('[Detail] join failed', error);
       Taro.showToast({ title: error instanceof Error ? error.message : '加入失败', icon: 'none' });
@@ -184,10 +195,11 @@ const DetailPage: React.FC = () => {
         if (!res.confirm) return;
         try {
           if (!await ensureAuthorizedOrRedirect()) return;
-          await leaveSquadApi(squad.id);
+          const nextSquad = await leaveSquadApi(squad.id);
           markPagesNeedRefresh();
-          Taro.showToast({ title: '已退出', icon: 'success' });
-          forceRefresh();
+          shareSquadRef.current = nextSquad;
+          setSquad(nextSquad);
+          await showSuccessToast('已退出');
         } catch (error) {
           console.error('[Detail] leave failed', error);
           Taro.showToast({ title: error instanceof Error ? error.message : '退出失败', icon: 'none' });
@@ -206,8 +218,8 @@ const DetailPage: React.FC = () => {
         try {
           await dismissSquadApi(squad.id);
           markPagesNeedRefresh();
-          Taro.showToast({ title: '已解散', icon: 'success' });
-          setTimeout(() => Taro.redirectTo({ url: '/pages/index/index' }), 400);
+          await showSuccessToastAndWait('已解散');
+          Taro.redirectTo({ url: '/pages/index/index' });
         } catch (error) {
           console.error('[Detail] dismiss failed', error);
           Taro.showToast({ title: error instanceof Error ? error.message : '解散失败', icon: 'none' });
@@ -231,7 +243,6 @@ const DetailPage: React.FC = () => {
   const handleCopySquad = async () => {
     try {
       await Taro.setClipboardData({ data: formatSquadStatusText(squad) });
-      Taro.showToast({ title: '车况已复制', icon: 'success' });
     } catch (error) {
       console.error('[Detail] copy squad failed', error);
       Taro.showToast({ title: '复制失败，请重试', icon: 'none' });
@@ -273,9 +284,10 @@ const DetailPage: React.FC = () => {
       setGameId(result.user.gameId || '');
       setMyNickname(result.user.nickname);
       setMyGameId(result.user.gameId || '');
+      setProfileUser(result.user);
       setIsEditingMyInfo(false);
       markPagesNeedRefresh();
-      Taro.showToast({ title: '上车信息已更新', icon: 'success' });
+      await showSuccessToast('保存成功');
     } catch (error) {
       console.error('[Detail] update passenger info failed', error);
       Taro.showToast({ title: error instanceof Error ? error.message : '上车信息更新失败', icon: 'none' });
@@ -283,7 +295,7 @@ const DetailPage: React.FC = () => {
   };
 
   return (
-    <View className={styles.page} data-version={version}>
+    <View className={styles.page}>
       <View className={styles.notice}>请准时上线并使用OOPZ语音，下车/迟到/解散等特殊情况请提前在微信群通知车队成员。</View>
       <View className={styles.headerCard}>
         <View className={styles.headerTop}>
@@ -425,6 +437,16 @@ const DetailPage: React.FC = () => {
           <Button className={styles.dangerButton} onClick={handleLeave}>退出我的座位</Button>
         </View>
       )}
+
+      <ProfileCompletionModal
+        user={profileUser}
+        visible={!isUserProfileComplete(profileUser)}
+        onCompleted={(nextUser) => {
+          setProfileUser(nextUser);
+          setNickname(nextUser.nickname);
+          setGameId(nextUser.gameId || '');
+        }}
+      />
     </View>
   );
 };

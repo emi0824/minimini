@@ -13,6 +13,7 @@ import {
   demoteAdminUser,
   disableUser,
   enableUser,
+  getAccessErrorMessage,
   getAccessState,
   getAdminUsers,
   getCachedAccessState,
@@ -23,6 +24,7 @@ import {
 } from '@/services/accessControl';
 import { Squad, UserProfile } from '@/types/squad';
 import { formatMonthDay } from '@/utils/date';
+import { showSuccessToast } from '@/utils/toast';
 import styles from './index.module.scss';
 
 interface MinePageProps {
@@ -31,7 +33,7 @@ interface MinePageProps {
 }
 
 const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 }) => {
-  const { version, refresh } = useFocusRefresh();
+  const { version } = useFocusRefresh();
   const [currentUser, setCurrentUser] = useState<UserProfile>(() => getCurrentUser());
   const [nickname, setNickname] = useState(currentUser.nickname === '未命名成员' ? '' : currentUser.nickname);
   const [gameId, setGameId] = useState(currentUser.gameId || '');
@@ -58,7 +60,9 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       setAccessState(state);
       setCurrentUser(state.user);
       setIsAuthorized(true);
-      if (state.needsGroupVerify) {
+      if (state.needsGroupBinding) {
+        setSquads([]);
+      } else if (state.needsGroupVerify) {
         try {
           const result = await verifyWechatGroupAccess();
           if (!isLatestRefresh()) return;
@@ -67,7 +71,12 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
           const nextSquads = await getSquadsApi();
           if (isLatestRefresh()) setSquads(nextSquads);
         } catch (error) {
-          if (isLatestRefresh()) setSquads([]);
+          if (isLatestRefresh()) {
+            const message = getAccessErrorMessage(error, '请从绑定微信群的小程序卡片进入完成验证');
+            setSquads([]);
+            setAccessState({ ...state, message });
+          }
+          return;
         }
       } else if (!state.isDisabled) {
         const nextSquads = await getSquadsApi();
@@ -114,10 +123,10 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     const isPassenger = Boolean(item.isJoined) || item.passengers.some((passenger) => passenger.openid === currentUser.openid);
     return isPassenger && !isCreator;
   });
-  const accessBlocked = accessState?.isDisabled || accessState?.needsGroupVerify;
+  const accessBlocked = accessState?.isDisabled || accessState?.needsGroupBinding || accessState?.needsGroupVerify;
   const accessDescription = accessState?.isDisabled
     ? '你的使用权限已被管理员移除。如需恢复，请联系群管理员确认。'
-    : '本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。';
+    : accessState?.message || '本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。';
   const canViewMine = isAuthorized && accessState && !accessBlocked;
   const accessOverlayTitle = !isAuthorized
     ? '需要授权微信身份'
@@ -125,7 +134,9 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       ? '正在验证访问权限'
       : accessState.isDisabled
         ? '使用权限已移除'
-        : '需要完成微信群验证';
+        : accessState.needsGroupBinding
+          ? '等待微信群绑定'
+          : '需要完成微信群验证';
   const accessOverlayDesc = !isAuthorized
     ? '请先授权微信身份。管理员授权后可直接进入；普通成员需从准入微信群卡片进入完成验证。'
     : !accessState
@@ -167,8 +178,7 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       setIsAuthorized(true);
       setNickname(nextUser.nickname === '未命名成员' ? '' : nextUser.nickname);
       setGameId(nextUser.gameId || '');
-      Taro.showToast({ title: '个人资料已保存', icon: 'success' });
-      refresh();
+      await showSuccessToast('保存成功');
     } catch (error) {
       console.error('[Mine] update profile failed', error);
       Taro.showToast({ title: error instanceof Error ? error.message : '保存失败', icon: 'none' });
@@ -180,37 +190,25 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       const nextGroupBinding = await bindWechatGroup();
       setGroupBinding(nextGroupBinding);
       await refreshAccessState();
-      Taro.showToast({ title: '目标微信群已绑定', icon: 'success' });
+      await showSuccessToast('绑定成功');
     } catch (error) {
       Taro.showToast({ title: error instanceof Error ? error.message : '绑定失败', icon: 'none' });
     }
   };
 
   const handleUnbindGroup = async () => {
-    const showEditableModal = Taro.showModal as unknown as (options: {
-      title: string;
-      content: string;
-      confirmText: string;
-      editable: boolean;
-      placeholderText: string;
-    }) => Promise<{ confirm: boolean; content?: string }>;
     try {
-      const result = await showEditableModal({
+      const result = await Taro.showModal({
         title: '解绑准入微信群',
-        content: '解绑会清除当前绑定群、全部车队、普通成员账号和所有群验证数据，仅保留管理员账号。请输入“确认解绑”继续。',
+        content: '解绑会清除当前绑定群、全部车队、普通成员账号和所有群验证数据，仅保留管理员账号。确认继续解绑？',
+        cancelText: '取消',
         confirmText: '确认解绑',
-        editable: true,
-        placeholderText: '请输入“确认解绑”'
       });
       if (!result.confirm) return;
-      if (String(result.content || '').trim() !== '确认解绑') {
-        Taro.showToast({ title: '输入内容不正确，已取消解绑', icon: 'none' });
-        return;
-      }
       const nextGroupBinding = await unbindWechatGroup();
       setGroupBinding(nextGroupBinding);
       await refreshAccessState();
-      Taro.showToast({ title: '已解绑微信群', icon: 'success' });
+      await showSuccessToast('解绑成功');
     } catch (error) {
       Taro.showToast({ title: error instanceof Error ? error.message : '解绑失败', icon: 'none' });
     }
@@ -235,7 +233,7 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
             await promoteUserToAdmin(user.openid);
           }
           setAdminUsers(await getAdminUsers());
-          Taro.showToast({ title: isDemote ? '已取消管理员' : '已设为管理员', icon: 'success' });
+          await showSuccessToast(isDemote ? '已取消管理员' : '已设为管理员');
         } catch (error) {
           Taro.showToast({ title: error instanceof Error ? error.message : '操作失败', icon: 'none' });
         }
@@ -261,7 +259,7 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
             await disableUser(user.openid, '管理员禁用');
           }
           setAdminUsers(await getAdminUsers());
-          Taro.showToast({ title: user.disabled ? '已恢复成员' : '已禁用成员', icon: 'success' });
+          await showSuccessToast(user.disabled ? '已恢复成员' : '已禁用成员');
         } catch (error) {
           Taro.showToast({ title: error instanceof Error ? error.message : '操作失败', icon: 'none' });
         }

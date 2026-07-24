@@ -8,6 +8,8 @@ export interface AccessState {
   isAdmin: boolean;
   isRootAdmin: boolean;
   isDisabled: boolean;
+  isGroupBound: boolean;
+  needsGroupBinding: boolean;
   isGroupVerified: boolean;
   needsGroupVerify: boolean;
   message: string;
@@ -49,10 +51,12 @@ export const clearCachedShareTicket = () => {
 
 export const cacheCurrentShareTicket = (ticket?: string) => {
   const enterOptions = Taro.getEnterOptionsSync?.();
-  const launchOptions = Taro.getLaunchOptionsSync?.();
-  const routeParams = Taro.getCurrentInstance?.().router?.params;
-  const shareTicket = ticket || routeParams?.shareTicket || enterOptions?.shareTicket || launchOptions?.shareTicket || '';
-  if (shareTicket) saveShareTicket(shareTicket);
+  const shareTicket = ticket || enterOptions?.shareTicket || '';
+  if (shareTicket) {
+    saveShareTicket(shareTicket);
+  } else {
+    clearCachedShareTicket();
+  }
   return shareTicket;
 };
 
@@ -65,8 +69,11 @@ const getErrorMessage = (error: unknown, fallback: string) => {
       ? error.errMsg
       : '';
   if (message.includes('invalid shareTicket')) return '微信群凭证已失效，请回到绑定微信群，重新点击最新的小程序卡片进入';
+  if (message.includes('不在允许的微信群内')) return '当前微信群不是已绑定微信群，请从绑定微信群的小程序卡片进入';
   return message || fallback;
 };
+
+export const getAccessErrorMessage = (error: unknown, fallback: string) => getErrorMessage(error, fallback);
 
 const withTimeout = async <T,>(promise: Promise<T>, message: string, timeout = 8000): Promise<T> => {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -93,20 +100,28 @@ const createAccessState = (user: UserProfile): AccessState => {
   const isAdmin = user.role === 'admin';
   const isRootAdmin = user.isRootAdmin === true;
   const isDisabled = user.disabled === true;
+  const isGroupBound = user.isGroupBound === true;
+  const needsGroupBinding = !isDisabled && !isRootAdmin && !isGroupBound;
   const groupVerifiedAt = Number(user.groupVerifiedAt || 0);
-  const isGroupVerified = isAdmin || (
+  const groupBoundAt = Number(user.groupBoundAt || 0);
+  const isGroupVerified = isRootAdmin || (
+    isGroupBound
+    &&
     user.groupVerified === true
     && groupVerifiedAt > 0
+    && groupVerifiedAt >= groupBoundAt
     && Date.now() - groupVerifiedAt <= GROUP_VERIFY_TTL
   );
-  const needsGroupVerify = !isDisabled && !isGroupVerified;
+  const needsGroupVerify = !isDisabled && !needsGroupBinding && !isGroupVerified;
   const message = isDisabled
     ? (user.disabledReason || '账号已被管理员禁用')
-    : needsGroupVerify
-      ? '请从指定微信群进入完成准入验证'
-      : '权限正常';
+    : needsGroupBinding
+      ? '请等待管理页绑定微信群'
+      : needsGroupVerify
+        ? '请从指定微信群进入完成准入验证'
+        : '权限正常';
 
-  return { user, isAdmin, isRootAdmin, isDisabled, isGroupVerified, needsGroupVerify, message };
+  return { user, isAdmin, isRootAdmin, isDisabled, isGroupBound, needsGroupBinding, isGroupVerified, needsGroupVerify, message };
 };
 
 export const getCachedAccessState = () => createAccessState(getCurrentUser());
@@ -116,7 +131,7 @@ export const getAccessState = async (): Promise<AccessState> => createAccessStat
 export const ensureActiveAccess = async () => {
   await ensureAuthenticatedUser();
   const state = await getAccessState();
-  if (state.isDisabled || state.needsGroupVerify) throw new Error(state.message);
+  if (state.isDisabled || state.needsGroupBinding || state.needsGroupVerify) throw new Error(state.message);
   return state;
 };
 
@@ -133,6 +148,11 @@ export const ensureAuthorizedOrRedirect = async () => {
     if (state.isDisabled) {
       Taro.showToast({ title: state.message, icon: 'none' });
       setTimeout(() => Taro.redirectTo({ url: '/pages/index/index?tab=mine' }), 350);
+      return false;
+    }
+    if (state.needsGroupBinding) {
+      Taro.showToast({ title: state.message, icon: 'none' });
+      setTimeout(() => Taro.redirectTo({ url: '/pages/index/index' }), 350);
       return false;
     }
     if (state.needsGroupVerify) {

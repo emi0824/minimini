@@ -412,3 +412,22 @@
   border-color: rgba(255, 70, 85, 0.45);
   background: rgba(255, 70, 85, 0.1);
 }
+
+.bindingPendingPage {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 100vh;
+  padding: 64rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: $color-bg-page;
+}
+
+.bindingPendingText {
+  color: $color-text-primary;
+  font-size: 34rpx;
+  font-weight: $font-weight-bold;
+  line-height: 1.6;
+  text-align: center;
+}
