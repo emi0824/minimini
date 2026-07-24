@@ -11,6 +11,11 @@
   },
   "scripts": {
     "build:weapp": "taro build --type weapp",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src --ext .ts,.tsx --max-warnings=0",
+    "test": "node --test tests/*.test.js",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run build:weapp",
+    "audit:prod": "pnpm audit --prod",
     "build:swan": "taro build --type swan",
     "build:alipay": "taro build --type alipay",
     "build:tt": "taro build --type tt",

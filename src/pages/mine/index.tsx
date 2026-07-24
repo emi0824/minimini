@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, Button, Input } from '@tarojs/components';
 import Taro, { useLoad, useShareAppMessage } from '@tarojs/taro';
 import shareCommonImage from '@/assets/share-common.jpg';
@@ -47,7 +47,7 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     cacheCurrentShareTicket(String(options?.shareTicket || ''));
   });
 
-  const refreshAccessState = async () => {
+  const refreshAccessState = useCallback(async () => {
     const refreshSeq = refreshSeqRef.current + 1;
     refreshSeqRef.current = refreshSeq;
     const isLatestRefresh = () => refreshSeqRef.current === refreshSeq;
@@ -86,9 +86,8 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       }
     } catch (error) {
       console.info('[Mine] access state skipped', error);
-      if (isLatestRefresh() && !accessState) setIsAuthorized(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -107,7 +106,7 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     setGameId(cachedUser.gameId || '');
     setAccessState(getCachedAccessState());
     refreshAccessState();
-  }, [active, version, refreshSignal]);
+  }, [active, refreshAccessState, refreshSignal, version]);
 
   const created = squads.filter((item) => Boolean(item.isCreator) || item.creatorOpenid === currentUser.openid);
   const joined = squads.filter((item) => {
@@ -187,23 +186,34 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     }
   };
 
-  const handleUnbindGroup = () => {
-    Taro.showModal({
-      title: '解绑准入微信群',
-      content: '解绑会清除当前绑定群、全部车队、普通成员账号和所有群验证数据，仅保留管理员账号。确认解绑？',
-      confirmText: '确认解绑',
-      success: async (res) => {
-        if (!res.confirm) return;
-        try {
-          const nextGroupBinding = await unbindWechatGroup();
-          setGroupBinding(nextGroupBinding);
-          await refreshAccessState();
-          Taro.showToast({ title: '已解绑微信群', icon: 'success' });
-        } catch (error) {
-          Taro.showToast({ title: error instanceof Error ? error.message : '解绑失败', icon: 'none' });
-        }
+  const handleUnbindGroup = async () => {
+    const showEditableModal = Taro.showModal as unknown as (options: {
+      title: string;
+      content: string;
+      confirmText: string;
+      editable: boolean;
+      placeholderText: string;
+    }) => Promise<{ confirm: boolean; content?: string }>;
+    try {
+      const result = await showEditableModal({
+        title: '解绑准入微信群',
+        content: '解绑会清除当前绑定群、全部车队、普通成员账号和所有群验证数据，仅保留管理员账号。请输入“确认解绑”继续。',
+        confirmText: '确认解绑',
+        editable: true,
+        placeholderText: '请输入“确认解绑”'
+      });
+      if (!result.confirm) return;
+      if (String(result.content || '').trim() !== '确认解绑') {
+        Taro.showToast({ title: '输入内容不正确，已取消解绑', icon: 'none' });
+        return;
       }
-    });
+      const nextGroupBinding = await unbindWechatGroup();
+      setGroupBinding(nextGroupBinding);
+      await refreshAccessState();
+      Taro.showToast({ title: '已解绑微信群', icon: 'success' });
+    } catch (error) {
+      Taro.showToast({ title: error instanceof Error ? error.message : '解绑失败', icon: 'none' });
+    }
   };
 
   const handleRoleAction = (user: UserProfile) => {
@@ -340,7 +350,9 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
             <View>
               <Text className={styles.rowMeta}>当前已有准入微信群。需要更换微信群时，请先解绑，解绑会清除全部车队和普通成员数据。</Text>
               <Text className={styles.groupCode}>绑定标识：{groupBinding.allowedGroupOpenGid}</Text>
-              <Button className={styles.dangerButton} onClick={handleUnbindGroup}>解绑当前微信群</Button>
+              {accessState.isRootAdmin
+                ? <Button className={styles.dangerButton} onClick={handleUnbindGroup}>解绑当前微信群</Button>
+                : <Text className={styles.rowMeta}>仅根管理员可以解绑当前微信群。</Text>}
             </View>
           ) : (
             <View>

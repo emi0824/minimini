@@ -54,6 +54,11 @@ export const request = async <T>(path: string, method: RequestMethod = 'GET', da
       }
     });
 
+    if (response.statusCode === 401) {
+      Taro.removeStorageSync(TOKEN_KEY);
+      throw new Error(response.data?.message || '登录已过期，请重新授权');
+    }
+
     if (response.statusCode < 200 || response.statusCode >= 300 || !response.data?.ok) {
       throw new Error(response.data?.message || `请求失败（${response.statusCode}）`);
     }

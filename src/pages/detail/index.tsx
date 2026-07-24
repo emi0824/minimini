@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, Button, Input, Textarea } from '@tarojs/components';
 import Taro, { useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
 import shareCardImage from '@/assets/share-card.jpg';
@@ -20,6 +20,8 @@ const DetailPage: React.FC = () => {
   const routeShareTicket = String(router.params.shareTicket || '');
   const [version, setVersion] = useState(0);
   const [squad, setSquad] = useState<Squad | undefined>();
+  const [isLoadingSquad, setIsLoadingSquad] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const shareSquadRef = useRef<Squad | undefined>();
   const user = getCurrentUser();
   const [nickname, setNickname] = useState(user.nickname === '未命名成员' ? '' : user.nickname);
@@ -37,17 +39,19 @@ const DetailPage: React.FC = () => {
     cacheCurrentShareTicket(String(options?.shareTicket || ''));
   });
 
-  const verifyAccessAndLoadSquad = async () => {
+  const verifyAccessAndLoadSquad = useCallback(async () => {
+    setIsLoadingSquad(true);
+    setLoadError('');
     try {
       cacheCurrentShareTicket(routeShareTicket);
       if (!hasAuthSession()) {
-        Taro.showToast({ title: '请先授权微信身份', icon: 'none' });
+        setLoadError('请先授权微信身份后加载车队。');
         return;
       }
 
       const state = await getAccessState();
       if (state.isDisabled) {
-        Taro.showToast({ title: state.message, icon: 'none' });
+        setLoadError(state.message);
         return;
       }
       if (state.needsGroupVerify) await verifyWechatGroupAccess(routeShareTicket);
@@ -57,13 +61,15 @@ const DetailPage: React.FC = () => {
       setSquad(nextSquad);
     } catch (error) {
       console.error('[Detail] load squad failed', error);
-      Taro.showToast({ title: error instanceof Error ? error.message : '车队加载失败', icon: 'none' });
+      setLoadError(error instanceof Error ? error.message : '车队加载失败，请稍后重试。');
+    } finally {
+      setIsLoadingSquad(false);
     }
-  };
+  }, [routeShareTicket, squadId]);
 
   useEffect(() => {
     verifyAccessAndLoadSquad();
-  }, [squadId, version]);
+  }, [verifyAccessAndLoadSquad, version]);
 
   usePullDownRefresh(async () => {
     try {
@@ -104,9 +110,14 @@ const DetailPage: React.FC = () => {
     return (
       <View className={styles.page}>
         <View className={styles.headerCard}>
-          <Text className={styles.title}>车队加载中</Text>
-          <Text className={styles.meta}>如果你是从群里的车队卡片进入，请先授权微信身份，系统会自动完成微信群验证。</Text>
-          <Button className={styles.primaryButton} onClick={handleAuthorizeAndLoad}>授权并加载车队</Button>
+          <Text className={styles.title}>{isLoadingSquad ? '车队加载中' : '暂时无法加载车队'}</Text>
+          <Text className={styles.meta}>{loadError || '如果你是从群里的车队卡片进入，请稍候，系统正在检查微信群权限。'}</Text>
+          {!isLoadingSquad && (
+            <Button className={styles.primaryButton} onClick={handleAuthorizeAndLoad}>
+              {hasAuthSession() ? '重新加载' : '授权并加载车队'}
+            </Button>
+          )}
+          {!isLoadingSquad && <Button className={styles.secondaryButton} onClick={() => Taro.redirectTo({ url: '/pages/index/index' })}>返回大厅</Button>}
         </View>
       </View>
     );

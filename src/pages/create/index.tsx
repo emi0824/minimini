@@ -192,7 +192,9 @@ const CreatePage: React.FC = () => {
         try {
           nearby = await getNearbySquadsApi(departDate, departTime);
         } catch (error) {
-          console.warn('[Create] nearby squad check skipped', error);
+          console.warn('[Create] nearby squad check failed', error);
+          Taro.showToast({ title: '附近车队校验失败，请检查网络后重试', icon: 'none' });
+          return;
         }
         if (nearby.length > 0) {
           const nearbySummary = nearby

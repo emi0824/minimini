@@ -59,10 +59,6 @@ export const bindWechatUserWithNickname = async (nickname: string): Promise<User
   return loginWithWechat(nickname.trim());
 };
 
-const loginAsGuest = async (nickname: string): Promise<UserProfile> => (
-  saveSession(await request<LoginResponse>('/api/auth/guest-login', 'POST', { nickname }, { skipAuth: true }))
-);
-
 export const ensureAuthenticatedUser = async (nickname?: string): Promise<UserProfile> => {
   const cached = getCurrentUser();
   if (getAuthToken()) return cached;

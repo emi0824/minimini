@@ -1,7 +1,7 @@
 import type { CreateSquadInput, JoinSquadInput, UpdatePassengerInfoInput } from '@/services/squad';
 import { Passenger, Squad, SquadStatus, UserProfile } from '@/types/squad';
 import { request } from '@/services/request';
-import { getSquadDepartAt, getSquadStatus } from '@/utils/squad';
+import { getSquadStatus } from '@/utils/squad';
 
 const normalizeStatus = (squad: Pick<Squad, 'departDate' | 'departTime'>, status: string | undefined, passengers: Passenger[], capacity: number): SquadStatus => {
   if (status === 'cancelled') return status;
@@ -64,13 +64,13 @@ export const getRemoteHome = async (): Promise<RemoteHomeData> => {
 export const getRemoteSquadById = async (id: number): Promise<Squad> => normalizeSquad(await request<Squad>(`/api/squads/${id}`));
 
 export const getRemoteNearbySquads = async (departDate: string, departTime: string, excludeId = 0): Promise<Squad[]> => {
-  const targetAt = getSquadDepartAt({ departDate, departTime });
-  const squads = await getRemoteSquads();
-  return squads.filter((squad) => (
-    squad.id !== excludeId
-    && squad.departDate === departDate
-    && Math.abs(getSquadDepartAt(squad) - targetAt) <= 30 * 60 * 1000
-  ));
+  const query = [
+    `departDate=${encodeURIComponent(departDate)}`,
+    `departTime=${encodeURIComponent(departTime)}`,
+    `excludeId=${encodeURIComponent(String(excludeId))}`
+  ].join('&');
+  const squads = await request<Squad[]>(`/api/squads/nearby?${query}`);
+  return squads.map(normalizeSquad);
 };
 
 export const createRemoteSquad = async (input: CreateSquadInput): Promise<Squad> => (

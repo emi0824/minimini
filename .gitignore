@@ -5,3 +5,9 @@ dist/
 .auth/
 .DS_Store
 *.local
+.env.*
+*.pem
+*.key
+project.private.config.json
+server/app.log
+server/backups/

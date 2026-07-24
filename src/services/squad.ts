@@ -234,6 +234,9 @@ export const getNearbySquads = (departDate: string, departTime: string, excludeI
   return getSquads().filter((squad) => (
     squad.id !== excludeId
     && squad.departDate === departDate
+    && squad.status !== 'cancelled'
+    && !isSquadDeparted(squad)
+    && squad.passengers.length < squad.capacity
     && Math.abs(getSquadDepartAt(squad) - target) <= 30 * 60 * 1000
   ));
 };

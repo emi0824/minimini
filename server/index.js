@@ -4,6 +4,8 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const net = require('net');
+const { writeFileAtomic } = require('./persistence');
+const { SUBSCRIBE_STATUS_PHRASES, isNearbyRecruitingSquad } = require('./rules');
 
 const PORT = Number(process.env.PORT || 3000);
 const PROXY_TARGET = process.env.PROXY_TARGET;
@@ -23,6 +25,9 @@ const SQUAD_TAGS = ['接受分差', '不接受分差', '排位车', '匹配车',
 const SQUAD_TAG_SET = new Set(SQUAD_TAGS);
 const SQUAD_RETENTION_MS = 12 * 60 * 60 * 1000;
 const DEPART_REMINDER_BEFORE_MS = 15 * 60 * 1000;
+const DEPART_REMINDER_RETRY_INTERVAL_MS = 60 * 1000;
+const DEPART_REMINDER_MAX_ATTEMPTS = 3;
+const WECHAT_REQUEST_TIMEOUT_MS = 10 * 1000;
 
 const loadEnvFile = () => {
   try {
@@ -176,7 +181,7 @@ setInterval(() => {
 
 const ensureData = () => {
   if (!fs.existsSync(DATA_FILE)) {
-    fs.writeFileSync(DATA_FILE, JSON.stringify(initialData, null, 2));
+    writeFileAtomic(DATA_FILE, JSON.stringify(initialData, null, 2));
   }
 };
 
@@ -232,13 +237,13 @@ const readData = () => {
     changed = true;
   }
   data.settings = data.settings || {};
-  if (changed) fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+  if (changed) writeData(data);
   return data;
 };
 
 const writeData = (data) => {
   if (Array.isArray(data.users)) data.users.forEach((user) => { delete user.sessionKey; });
-  fs.writeFileSync(DATA_FILE, JSON.stringify(data, null, 2));
+  writeFileAtomic(DATA_FILE, JSON.stringify(data, null, 2));
 };
 
 let writeQueue = Promise.resolve();
@@ -298,6 +303,9 @@ const wxRequest = (url, payload) => new Promise((resolve, reject) => {
     });
   });
   request.on('error', reject);
+  request.setTimeout(WECHAT_REQUEST_TIMEOUT_MS, () => {
+    request.destroy(new Error('微信接口请求超时'));
+  });
   if (body) request.write(body);
   request.end();
 });
@@ -415,7 +423,7 @@ const publicDepartTime = (value) => String(value || '--:--').slice(0, 5);
 
 const publicSquad = (squad, viewerOpenid = '') => {
   const normalized = normalizeSquad(squad);
-  const { creatorOpenid, reminderSentAt, ...rest } = normalized;
+  const { creatorOpenid, reminderSentAt, reminderAttemptedAt, reminderAttemptCount, ...rest } = normalized;
   return {
     ...rest,
     departTime: publicDepartTime(rest.departTime),
@@ -621,21 +629,28 @@ const removeSubscription = async (userOpenid, templateId, squadId) => withWriteL
 
 const sendSubscribeMessage = async ({ dataSnapshot, touser, templateId, squadId, page, data }) => {
   try {
-    if (!touser || !templateId) return;
-    if (!hasSubscription(dataSnapshot, touser, templateId, squadId)) return;
-    if (String(touser).startsWith('guest_') || String(touser).startsWith('mock_')) return;
+    if (!touser || !templateId) return 'skipped';
+    if (!hasSubscription(dataSnapshot, touser, templateId, squadId)) return 'skipped';
+    if (String(touser).startsWith('guest_') || String(touser).startsWith('mock_')) return 'skipped';
     const accessToken = await getWechatAccessToken();
     const url = new URL('https://api.weixin.qq.com/cgi-bin/message/subscribe/send');
     url.searchParams.set('access_token', accessToken);
     const result = await wxRequest(url, { touser, template_id: templateId, page, data });
     if (result.errcode) {
-      console.warn('[Subscribe] send failed', { errcode: result.errcode, errmsg: result.errmsg, templateId, touser });
-      if (result.errcode === 43101) await removeSubscription(touser, templateId, squadId);
+      console.warn('[Subscribe] send failed', { errcode: result.errcode, errmsg: result.errmsg, templateId, squadId });
+      if (result.errcode === 43101) {
+        await removeSubscription(touser, templateId, squadId);
+        return 'skipped';
+      }
+      if ([40001, 40014, 42001].includes(result.errcode)) accessTokenCache = { token: '', expiresAt: 0 };
+      return 'retry';
     } else {
       await removeSubscription(touser, templateId, squadId);
+      return 'sent';
     }
   } catch (error) {
     console.warn('[Subscribe] send skipped', error.message || error);
+    return 'retry';
   }
 };
 
@@ -658,7 +673,7 @@ const notifyStatusChanged = (dataSnapshot, userOpenid, squad, thing) => sendSubs
   squadId: squad.id,
   page: `/pages/detail/index?id=${squad.id}`,
   data: {
-    phrase21: { value: thing.slice(0, 20) },
+    phrase21: { value: thing },
     thing1: { value: squad.title.slice(0, 20) }
   }
 });
@@ -670,7 +685,7 @@ const notifyDepartReminder = (dataSnapshot, userOpenid, squad) => sendSubscribeM
   squadId: squad.id,
   page: `/pages/detail/index?id=${squad.id}`,
   data: {
-    phrase21: { value: '15分钟后发车' },
+    phrase21: { value: SUBSCRIBE_STATUS_PHRASES.departingSoon },
     thing1: { value: `${publicDepartTime(squad.departTime)} ${squad.title}`.slice(0, 20) }
   }
 });
@@ -681,8 +696,15 @@ const runScheduledMaintenance = async () => {
     const reminders = [];
     data.squads.forEach((squad) => {
       const untilDepart = squadDepartAt(squad) - now;
-      if (untilDepart <= 0 || untilDepart > DEPART_REMINDER_BEFORE_MS || squad.reminderSentAt) return;
-      squad.reminderSentAt = now;
+      const lastAttemptAt = Number(squad.reminderAttemptedAt || 0);
+      if (
+        untilDepart <= 0
+        || untilDepart > DEPART_REMINDER_BEFORE_MS
+        || squad.reminderSentAt
+        || now - lastAttemptAt < DEPART_REMINDER_RETRY_INTERVAL_MS
+      ) return;
+      squad.reminderAttemptedAt = now;
+      squad.reminderAttemptCount = Number(squad.reminderAttemptCount || 0) + 1;
       reminders.push({
         squad: normalizeSquad(squad),
         recipients: Array.from(new Set(squad.passengers.map((passenger) => passenger.openid).filter(Boolean)))
@@ -691,9 +713,15 @@ const runScheduledMaintenance = async () => {
     return { reminders, dataSnapshot: JSON.parse(JSON.stringify(data)) };
   });
 
-  jobs.reminders.forEach(({ squad, recipients }) => {
-    recipients.forEach((userOpenid) => notifyDepartReminder(jobs.dataSnapshot, userOpenid, squad));
-  });
+  await Promise.all(jobs.reminders.map(async ({ squad, recipients }) => {
+    const results = await Promise.all(recipients.map((userOpenid) => notifyDepartReminder(jobs.dataSnapshot, userOpenid, squad)));
+    const shouldRetry = results.includes('retry') && Number(squad.reminderAttemptCount || 0) < DEPART_REMINDER_MAX_ATTEMPTS;
+    await withWriteLock((data) => {
+      const liveSquad = findSquad(data, squad.id);
+      if (!liveSquad) return;
+      if (!shouldRetry || isSquadDeparted(liveSquad)) liveSquad.reminderSentAt = Date.now();
+    });
+  }));
 };
 
 const loginResponse = async (userOpenid, userNickname, sessionKey, userGameId = '') => withWriteLock((data) => {
@@ -874,7 +902,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/admin/group/unbind' && req.method === 'POST') {
       checkRateLimit(req, 'admin-write', 60, 60 * 1000);
       const result = await withWriteLock((data) => {
-        requireAdmin(req, data);
+        requireRootAdmin(req, data);
         clearGroupAccessData(data);
         return getGroupBindingState(data);
       });
@@ -896,11 +924,16 @@ const server = http.createServer(async (req, res) => {
       const queryTime = departTime(url.searchParams.get('departTime'));
       const excludeId = Number(url.searchParams.get('excludeId') || 0);
       const targetAt = squadDepartAt({ departDate: queryDate, departTime: queryTime });
-      const nearby = data.squads.filter((squad) => (
-        squad.id !== excludeId
-        && squad.departDate === queryDate
-        && Math.abs(squadDepartAt(squad) - targetAt) <= 30 * 60 * 1000
-      ));
+      const now = Date.now();
+      const nearby = data.squads.filter((squad) => isNearbyRecruitingSquad({
+        squad,
+        excludeId,
+        queryDate,
+        targetAt,
+        now,
+        departAt: squadDepartAt(squad),
+        windowMs: 30 * 60 * 1000
+      }));
       ok(res, nearby.map((squad) => publicSquad(squad, user.openid)));
       return;
     }
@@ -1016,7 +1049,7 @@ const server = http.createServer(async (req, res) => {
         return { dismissedSquad: snapshot, dataSnapshot, userOpenid: user.openid };
       });
       dismissedSquad.passengers.filter((item) => item.openid !== userOpenid).forEach((item) => {
-        notifyStatusChanged(dataSnapshot, item.openid, dismissedSquad, '车队已解散');
+        notifyStatusChanged(dataSnapshot, item.openid, dismissedSquad, SUBSCRIBE_STATUS_PHRASES.dismissed);
       });
       ok(res, null);
       return;

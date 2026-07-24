@@ -35,6 +35,11 @@ const SquadCard: React.FC<SquadCardProps> = ({ squad }) => {
     event.stopPropagation?.();
   };
 
+  const handlePrimaryClick = (event: { stopPropagation?: () => void }) => {
+    stopCardClick(event);
+    handleDetail();
+  };
+
   return (
     <View className={cardClassName} onClick={handleDetail}>
       <View className={styles.accent} />
@@ -77,10 +82,7 @@ const SquadCard: React.FC<SquadCardProps> = ({ squad }) => {
           {squad.status !== 'ready' && <Text className={isDeparted ? styles.statusBadgeDeparted : styles.statusBadge}>{isDeparted ? '已发车' : '招募中'}</Text>}
           {isCreator && <Text className={styles.ownerBadge}>我创建的</Text>}
         </View>
-        <View className={styles.primaryButton} onClick={(event) => {
-          stopCardClick(event);
-          handleDetail();
-        }}>
+        <View className={styles.primaryButton} onClick={handlePrimaryClick}>
           {isJoined ? '已加入' : isDeparted ? '查看' : '查看并加入'}
         </View>
       </View>

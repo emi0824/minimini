@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, Button } from '@tarojs/components';
 import Taro, { useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
 import shareCommonImage from '@/assets/share-common.jpg';
@@ -93,16 +93,16 @@ const IndexPage: React.FC = () => {
     accessStatusRef.current = accessStatus;
   }, [accessStatus]);
 
-  const loadHome = async (isLatestLoad: () => boolean) => {
+  const loadHome = useCallback(async (isLatestLoad: () => boolean) => {
     const result = await getHomeApi();
     if (!isLatestLoad()) return;
     const items = sortSquadsSmart(result.squads);
     setSquads(items);
     saveHomeSquads(items);
     setAccessStatus('allowed');
-  };
+  }, []);
 
-  const checkAccessAndLoad = async () => {
+  const checkAccessAndLoad = useCallback(async () => {
     cacheCurrentShareTicket();
     const loadSeq = loadSeqRef.current + 1;
     loadSeqRef.current = loadSeq;
@@ -180,11 +180,11 @@ const IndexPage: React.FC = () => {
     } finally {
       if (isLatestLoad()) setHomeRefreshing(false);
     }
-  };
+  }, [loadHome]);
 
   useEffect(() => {
     checkAccessAndLoad();
-  }, [version]);
+  }, [checkAccessAndLoad, version]);
 
   const handleRefresh = async () => {
     if (activeTab === 'mine') {
