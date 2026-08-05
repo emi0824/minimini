@@ -23,7 +23,8 @@ export const squads: Squad[] = [
       { id: 1, openid: 'mock_user_002', nickname: '老张', role: '队长', isLeader: true },
       { id: 2, openid: 'mock_user_001', nickname: '老王', role: '打野' },
       { id: 3, openid: 'mock_user_003', nickname: '阿强', role: '', note: '21:40 到' }
-    ]
+    ],
+    substitutes: []
   },
   {
     id: 2,
@@ -42,7 +43,8 @@ export const squads: Squad[] = [
       { id: 6, openid: 'mock_user_006', nickname: '石头', role: '上路' },
       { id: 7, openid: 'mock_user_007', nickname: '十三', role: 'AD' },
       { id: 8, openid: 'mock_user_008', nickname: '老周', role: '辅助' }
-    ]
+    ],
+    substitutes: []
   },
   {
     id: 3,
@@ -58,6 +60,7 @@ export const squads: Squad[] = [
     passengers: [
       { id: 9, openid: 'mock_user_001', nickname: '老王', role: '队长', isLeader: true },
       { id: 10, openid: 'mock_user_009', nickname: '小白', role: '' }
-    ]
+    ],
+    substitutes: []
   }
 ];

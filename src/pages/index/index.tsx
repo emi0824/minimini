@@ -1,16 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, Button } from '@tarojs/components';
-import Taro, { useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
+import Taro, { useDidShow, useLoad, usePullDownRefresh, useRouter, useShareAppMessage } from '@tarojs/taro';
 import shareCommonImage from '@/assets/share-common.jpg';
 import ProfileCompletionModal from '@/components/ProfileCompletionModal';
 import SquadCard from '@/components/SquadCard';
+import { createGuestSquad, GUEST_DEMO_USER, getGuestSquads } from '@/data/guestSquads';
 import MinePage from '@/pages/mine';
-import { useFocusRefresh } from '@/hooks/useFocusRefresh';
-import { getHomeApi } from '@/services/squadApi';
+import { markPagesNeedRefresh, useFocusRefresh } from '@/hooks/useFocusRefresh';
+import { getHomeApi, getSquadsApi } from '@/services/squadApi';
 import { ensureAuthenticatedUser, getCurrentUser, hasAuthSession, isUserProfileComplete } from '@/services/auth';
 import { cacheCurrentShareTicket, getAccessErrorMessage, getAccessState, getCachedAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
 import { Squad } from '@/types/squad';
 import { sortSquadsSmart } from '@/utils/squad';
+import { formatIncompleteSquadsText, getIncompleteUpcomingSquads } from '@/utils/squadText';
 import { showSuccessToast } from '@/utils/toast';
 import styles from './index.module.scss';
 
@@ -18,7 +20,7 @@ type DateFilter = 'all' | 'today' | 'tomorrow';
 const BEIJING_OFFSET = 8 * 60 * 60 * 1000;
 const getBeijingDate = (offsetDays = 0) => new Date(Date.now() + BEIJING_OFFSET + offsetDays * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 
-type AccessViewStatus = 'checking' | 'allowed' | 'needAuth' | 'waitingBinding' | 'needGroup' | 'disabled';
+type AccessViewStatus = 'checking' | 'allowed' | 'needAuth' | 'waitingBinding' | 'needGroup' | 'disabled' | 'error';
 type HomeTab = 'lobby' | 'mine';
 const HOME_CACHE_TTL = 5 * 60 * 1000;
 
@@ -54,7 +56,10 @@ const clearHomeSquads = () => {
 const IndexPage: React.FC = () => {
   const router = useRouter();
   const startsOnMine = router.params.tab === 'mine';
+  const startsAsGuest = router.params.guest === '1';
   const [activeTab, setActiveTab] = useState<HomeTab>(() => (startsOnMine ? 'mine' : 'lobby'));
+  const [isGuestMode, setIsGuestMode] = useState(startsAsGuest);
+  const [guestSquads, setGuestSquads] = useState<Squad[]>(getGuestSquads);
   const [hasOpenedMine, setHasOpenedMine] = useState(startsOnMine);
   const [mineRefreshSignal, setMineRefreshSignal] = useState(0);
   const [dateFilter, setDateFilter] = useState<DateFilter>('all');
@@ -88,10 +93,21 @@ const IndexPage: React.FC = () => {
   }));
   const accessStatusRef = useRef(accessStatus);
   const loadSeqRef = useRef(0);
+  const copySquadsLockRef = useRef(false);
 
   useLoad((options) => {
     Taro.showShareMenu({ withShareTicket: true }).catch(() => undefined);
     cacheCurrentShareTicket(String(options?.shareTicket || ''));
+  });
+
+  useDidShow(() => {
+    const enterOptions = Taro.getEnterOptionsSync?.();
+    const enteredFromGroup = Boolean(enterOptions?.shareTicket);
+    const enteredAsGuest = String(enterOptions?.query?.guest || '') === '1';
+    if (enteredFromGroup && !enteredAsGuest) {
+      setIsGuestMode(false);
+      setActiveTab('lobby');
+    }
   });
 
   useEffect(() => {
@@ -109,6 +125,11 @@ const IndexPage: React.FC = () => {
   }, []);
 
   const checkAccessAndLoad = useCallback(async () => {
+    if (isGuestMode) {
+      setGuestSquads(getGuestSquads());
+      setHomeRefreshing(false);
+      return;
+    }
     cacheCurrentShareTicket();
     const loadSeq = loadSeqRef.current + 1;
     loadSeqRef.current = loadSeq;
@@ -192,19 +213,24 @@ const IndexPage: React.FC = () => {
       } else {
         clearHomeSquads();
         setSquads([]);
-        setAccessStatus('needAuth');
-        setAccessMessage(message || '请先授权微信身份');
+        setAccessStatus('error');
+        setAccessMessage(message || '准入状态检查失败，请重试');
       }
     } finally {
       if (isLatestLoad()) setHomeRefreshing(false);
     }
-  }, [loadHome]);
+  }, [isGuestMode, loadHome]);
 
   useEffect(() => {
+    if (activeTab !== 'lobby') return;
     checkAccessAndLoad();
-  }, [checkAccessAndLoad, version]);
+  }, [activeTab, checkAccessAndLoad, version]);
 
   const handleRefresh = async () => {
+    if (isGuestMode) {
+      await showSuccessToast('演示数据已刷新');
+      return;
+    }
     if (activeTab === 'mine') {
       setMineRefreshSignal((value) => value + 1);
       await showSuccessToast('已刷新');
@@ -224,9 +250,11 @@ const IndexPage: React.FC = () => {
   });
 
   const canUseLobby = accessStatus === 'allowed';
+  const canBrowseLobby = canUseLobby || isGuestMode;
+  const displayedSquads = isGuestMode ? guestSquads : squads;
   const today = getBeijingDate();
   const tomorrow = getBeijingDate(1);
-  const visibleSquads = sortSquadsSmart(squads.filter((item) => {
+  const visibleSquads = sortSquadsSmart(displayedSquads.filter((item) => {
     const matchesDate = dateFilter === 'all'
       || (dateFilter === 'today' && item.departDate === today)
       || (dateFilter === 'tomorrow' && item.departDate === tomorrow);
@@ -238,8 +266,14 @@ const IndexPage: React.FC = () => {
       ? '使用权限已移除'
       : accessStatus === 'needAuth'
         ? '需要授权微信身份'
-        : '需要完成微信群验证';
-  const accessButtonText = accessStatus === 'needAuth' ? '授权并继续' : '授权并验证';
+        : accessStatus === 'error'
+          ? '验证暂时失败'
+          : '需要完成微信群验证';
+  const accessButtonText = accessStatus === 'needAuth'
+    ? '授权并继续'
+    : accessStatus === 'error'
+      ? '重新验证'
+      : '授权并验证';
 
   const handleAuthorizeAndVerify = async () => {
     try {
@@ -251,6 +285,18 @@ const IndexPage: React.FC = () => {
   };
 
   const handleCreate = async () => {
+    if (isGuestMode) {
+      try {
+        const squad = createGuestSquad();
+        setGuestSquads(getGuestSquads());
+        markPagesNeedRefresh();
+        await showSuccessToast('创建成功');
+        Taro.navigateTo({ url: `/pages/detail/index?id=${squad.id}&guest=1` });
+      } catch (error) {
+        Taro.showToast({ title: error instanceof Error ? error.message : '创建失败', icon: 'none' });
+      }
+      return;
+    }
     if (!canUseLobby) {
       Taro.showToast({ title: '请先完成授权或微信群验证', icon: 'none' });
       return;
@@ -259,15 +305,53 @@ const IndexPage: React.FC = () => {
     Taro.navigateTo({ url: '/pages/create/index' });
   };
 
+  const handleCopyIncompleteSquads = async () => {
+    if (copySquadsLockRef.current) return;
+    copySquadsLockRef.current = true;
+    try {
+      let latestSquads: Squad[];
+      try {
+        latestSquads = sortSquadsSmart(await getSquadsApi());
+      } catch (error) {
+        console.error('[Lobby] refresh squads before copy failed', error);
+        Taro.showToast({ title: '车况刷新失败，请重试', icon: 'none' });
+        return;
+      }
+      setSquads(latestSquads);
+      saveHomeSquads(latestSquads);
+      const incompleteSquads = getIncompleteUpcomingSquads(latestSquads);
+      if (incompleteSquads.length === 0) {
+        Taro.showToast({ title: '当前没有未满员车队', icon: 'none' });
+        return;
+      }
+      try {
+        await Taro.setClipboardData({ data: formatIncompleteSquadsText(incompleteSquads) });
+        Taro.showToast({ title: `已复制${incompleteSquads.length}个车队`, icon: 'success' });
+      } catch (error) {
+        console.error('[Lobby] copy incomplete squads failed', error);
+        Taro.showToast({ title: '复制失败，请重试', icon: 'none' });
+      }
+    } finally {
+      copySquadsLockRef.current = false;
+    }
+  };
+
   const handleTabChange = (tab: HomeTab) => {
     if (tab === 'mine') setHasOpenedMine(true);
     setActiveTab(tab);
   };
 
-  if (accessStatus === 'waitingBinding') {
+  const handleGuestAuthorized = () => {
+    setProfileUser(getCurrentUser());
+    setIsGuestMode(false);
+    setMineRefreshSignal((value) => value + 1);
+  };
+
+  if (accessStatus === 'waitingBinding' && !isGuestMode) {
     return (
       <View className={styles.bindingPendingPage}>
         <Text className={styles.bindingPendingText}>请等待管理页绑定微信群</Text>
+        <Button className={styles.guestEntryButton} onClick={() => setIsGuestMode(true)}>游客体验</Button>
       </View>
     );
   }
@@ -275,14 +359,18 @@ const IndexPage: React.FC = () => {
   return (
     <View className={styles.page} data-version={version}>
       <View className={activeTab === 'lobby' ? styles.tabPaneActive : styles.tabPaneHidden}>
-        <View className={styles.notice}>请准时上线并使用OOPZ语音，下车/迟到/解散等特殊情况请提前在微信群通知车队成员。</View>
+        <View className={styles.notice}>
+          {isGuestMode
+            ? `游客模式，固定昵称“${GUEST_DEMO_USER.nickname}”，所有操作均为本地演示数据`
+            : '请准时上线并使用OOPZ语音，下车/迟到/解散等特殊情况请提前在微信群通知车队成员。'}
+        </View>
 
         <View className={styles.hero}>
           <View className={styles.heroGrid} />
           <Text className={styles.eyebrow}>近期车队概览</Text>
           <View className={styles.titleRow}>
             <Text className={styles.title}>港瓦夕阳红</Text>
-            <Text className={styles.statValue}>{canUseLobby ? squads.length : '--'}</Text>
+            <Text className={styles.statValue}>{canBrowseLobby ? displayedSquads.length : '--'}</Text>
           </View>
           <View className={styles.subtitleRow}>
             <Text className={styles.subtitle}>预约上车组队大厅</Text>
@@ -290,10 +378,12 @@ const IndexPage: React.FC = () => {
           </View>
         </View>
 
-        <View className={canUseLobby ? styles.lobbyContent : styles.lobbyContentHidden}>
+        <View className={canBrowseLobby ? styles.lobbyContent : styles.lobbyContentHidden}>
           <View className={styles.commandPanel}>
             <Button className={styles.primaryAction} onClick={handleCreate}>创建车队</Button>
-            <Button className={styles.secondaryAction} onClick={handleRefresh}>刷新</Button>
+            {!isGuestMode && (
+              <Button className={styles.secondaryAction} onClick={handleRefresh}>刷新</Button>
+            )}
           </View>
 
           <View className={styles.filterPanel}>
@@ -311,21 +401,33 @@ const IndexPage: React.FC = () => {
           </View>
 
           <View className={styles.list}>
-            {homeRefreshing && <Text className={styles.sectionDesc}>{squads.length > 0 ? '正在同步最新车队...' : '正在加载车队...'}</Text>}
+            {!isGuestMode && homeRefreshing && <Text className={styles.sectionDesc}>{squads.length > 0 ? '正在同步最新车队...' : '正在加载车队...'}</Text>}
             {visibleSquads.map((squad) => (
-              <SquadCard squad={squad} key={squad.id} />
+              <SquadCard squad={squad} guestMode={isGuestMode} key={squad.id} />
             ))}
-            {!homeRefreshing && visibleSquads.length === 0 && <Text className={styles.sectionDesc}>{squads.length === 0 ? '暂无车队，快来创建第一辆。' : '当前日期暂无车队。'}</Text>}
+            {(!homeRefreshing || isGuestMode) && visibleSquads.length === 0 && <Text className={styles.sectionDesc}>{displayedSquads.length === 0 ? '暂无车队，快来创建第一辆。' : '当前日期暂无车队。'}</Text>}
           </View>
         </View>
 
-        {!canUseLobby && (
+        {!canBrowseLobby && (
           <View className={styles.accessOverlay}>
-            <View className={styles.accessModal}>
-              <Text className={styles.accessTitle}>{accessTitle}</Text>
-              <Text className={styles.accessDesc}>{accessMessage}</Text>
-              {accessStatus !== 'checking' && accessStatus !== 'disabled' && (
-                <Button className={styles.primaryAction} onClick={handleAuthorizeAndVerify}>{accessButtonText}</Button>
+            <View className={`${styles.accessModal} ${accessStatus === 'needAuth' ? styles.authChoiceModal : ''}`}>
+              {accessStatus === 'needAuth' ? (
+                <>
+                  <Button className={styles.guestEntryPrimary} onClick={() => setIsGuestMode(true)}>游客体验</Button>
+                  <Button className={styles.authContinueButton} onClick={handleAuthorizeAndVerify}>授权并继续</Button>
+                </>
+              ) : (
+                <>
+                  <Text className={styles.accessTitle}>{accessTitle}</Text>
+                  <Text className={styles.accessDesc}>{accessMessage}</Text>
+                  {accessStatus !== 'checking' && accessStatus !== 'disabled' && (
+                    <Button className={styles.primaryAction} onClick={handleAuthorizeAndVerify}>{accessButtonText}</Button>
+                  )}
+                  {accessStatus !== 'checking' && (
+                    <Button className={styles.guestEntryButton} onClick={() => setIsGuestMode(true)}>游客体验</Button>
+                  )}
+                </>
               )}
             </View>
           </View>
@@ -333,7 +435,14 @@ const IndexPage: React.FC = () => {
       </View>
 
       <View className={activeTab === 'mine' ? styles.tabPaneActive : styles.tabPaneHidden}>
-        {hasOpenedMine && <MinePage active={activeTab === 'mine'} refreshSignal={mineRefreshSignal} />}
+        {hasOpenedMine && (
+          <MinePage
+            active={activeTab === 'mine'}
+            guestMode={isGuestMode}
+            refreshSignal={mineRefreshSignal}
+            onGuestAuthorized={handleGuestAuthorized}
+          />
+        )}
       </View>
 
       <View className={styles.customTabBar}>
@@ -345,9 +454,19 @@ const IndexPage: React.FC = () => {
         </View>
       </View>
 
+      {activeTab === 'lobby'
+        && !isGuestMode
+        && canUseLobby
+        && (profileUser.role === 'admin' || profileUser.isRootAdmin) && (
+          <Button className={styles.copySquadsFloatButton} onClick={handleCopyIncompleteSquads}>
+            <Text className={styles.copyButtonText}>复制</Text>
+            <Text className={styles.copyButtonText}>车况</Text>
+          </Button>
+        )}
+
       <ProfileCompletionModal
         user={profileUser}
-        visible={canUseLobby && !isUserProfileComplete(profileUser)}
+        visible={!isGuestMode && canUseLobby && !isUserProfileComplete(profileUser)}
         onCompleted={(nextUser) => {
           setProfileUser(nextUser);
           setMineRefreshSignal((value) => value + 1);

@@ -11,17 +11,29 @@ const {
 } = require('../server/subscription-grants');
 const {
   SUBSCRIBE_STATUS_PHRASES,
+  SUBSTITUTE_CAPACITY,
+  appendGroupVerificationAudit,
   buildSquadFullMessage,
+  captureDepartedSquadSnapshots,
   clearGroupScopedData,
+  getBeijingMonth,
+  getMemberMonthlyStats,
+  getSquadJoinSeatError,
+  getSquadMembers,
+  getSquadTitleLength,
+  incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
+  isProtectedSquadLeader,
   isValidGroupVerification,
   isValidSubscribePhrase,
+  normalizeMemberStatsData,
+  normalizeGroupVerificationAudits,
   shouldNotifySquadFull
 } = require('../server/rules');
 
 test('subscription status phrases satisfy WeChat phrase constraints', () => {
   assert.deepEqual(SUBSCRIBE_STATUS_PHRASES, {
-    dismissed: '已取消',
+    dismissed: '车队已解散',
     departingSoon: '即将发车'
   });
   Object.values(SUBSCRIBE_STATUS_PHRASES).forEach((value) => {
@@ -55,6 +67,13 @@ test('nearby check covers every eligible squad without creator filtering', () =>
   assert.equal(check(base, targetAt + 31 * 60 * 1000), false);
   assert.equal(check({ ...base, passengers: Array(5).fill({}) }), false);
   assert.equal(check({ ...base, status: 'cancelled' }), false);
+});
+
+test('squad title length counts ASCII as one and non-ASCII as two', () => {
+  assert.equal(getSquadTitleLength('abcdefghijabcdefghij'), 20);
+  assert.equal(getSquadTitleLength('一二三四五六七八九十'), 20);
+  assert.equal(getSquadTitleLength('一二三四五六七八九十一'), 22);
+  assert.equal(getSquadTitleLength('排位ABC123'), 10);
 });
 
 test('atomic file writes replace complete content and restrict permissions', () => {
@@ -105,6 +124,36 @@ test('squad full notification only fires when passenger count first reaches capa
   assert.equal(shouldNotifySquadFull({ previousCount: 6, nextCount: 5, capacity: 5 }), false);
 });
 
+test('squad substitute seats are independent and fixed at three', () => {
+  const squad = {
+    capacity: 2,
+    passengers: [
+      { openid: 'leader' },
+      { openid: 'member' }
+    ],
+    substitutes: [
+      { openid: 'sub-1' },
+      { openid: 'sub-2' }
+    ]
+  };
+
+  assert.equal(SUBSTITUTE_CAPACITY, 3);
+  assert.equal(getSquadMembers(squad).length, 4);
+  assert.equal(getSquadJoinSeatError(squad, 'new-user', 'passenger'), '正常车队已满，请选择加入替补');
+  assert.equal(getSquadJoinSeatError(squad, 'new-user', 'substitute'), '');
+  assert.equal(getSquadJoinSeatError(squad, 'sub-1', 'passenger'), '你已在车队中');
+  squad.substitutes.push({ openid: 'sub-3' });
+  assert.equal(getSquadJoinSeatError(squad, 'new-user', 'substitute'), '替补位置已满');
+});
+
+test('squad leader cannot be removed by member management', () => {
+  const squad = { creatorOpenid: 'leader' };
+  assert.equal(isProtectedSquadLeader(squad, { openid: 'leader' }), true);
+  assert.equal(isProtectedSquadLeader(squad, { openid: 'legacy', isLeader: true }), true);
+  assert.equal(isProtectedSquadLeader(squad, { openid: 'member' }), false);
+  assert.equal(isProtectedSquadLeader(squad, { openid: 'substitute' }), false);
+});
+
 test('squad full notification lists every passenger and current passenger count', () => {
   assert.deepEqual(buildSquadFullMessage({
     passengers: [
@@ -117,6 +166,161 @@ test('squad full notification lists every passenger and current passenger count'
     passengerNames: 'QQ/Puppyoo/q/youska',
     participantCount: '已有4人加入车队'
   });
+});
+
+test('squad full notification adds an ellipsis when passenger names exceed 20 characters', () => {
+  const message = buildSquadFullMessage({
+    passengers: [
+      { nickname: '一二三四五六七八九十' },
+      { nickname: '甲乙丙丁戊己庚辛壬癸' }
+    ]
+  });
+
+  assert.equal(message.passengerNames, '一二三四五六七八九十/甲乙丙丁戊己庚辛…');
+  assert.equal(Array.from(message.passengerNames).length, 20);
+});
+
+test('member activity statistics persist departed passenger snapshots after squads are removed', () => {
+  const data = {
+    users: [
+      { openid: 'alice', nickname: '小艾' },
+      { openid: 'bob', nickname: '小北' },
+      { openid: 'carol', nickname: '小陈' }
+    ],
+    memberMonthlyStats: {},
+    memberStatsConfig: {
+      substituteStartedAt: Date.parse('2026-08-01T00:00:00+08:00')
+    },
+    squads: [
+      {
+        id: 1,
+        createdAt: 1001,
+        creatorOpenid: 'alice',
+        creatorName: '小艾',
+        departDate: '2026-07-20',
+        departTime: '20:00:00',
+        passengers: [
+          { openid: 'alice', nickname: '小艾' },
+          { openid: 'bob', nickname: '小北' },
+          { openid: 'bob', nickname: '重复乘员' }
+        ],
+        substitutes: [
+          { openid: 'carol', nickname: '小陈' },
+          { openid: 'carol', nickname: '重复替补' }
+        ]
+      },
+      {
+        id: 2,
+        createdAt: 1002,
+        creatorOpenid: 'bob',
+        creatorName: '小北',
+        departDate: '2026-08-10',
+        departTime: '20:00:00',
+        passengers: [{ openid: 'bob', nickname: '小北' }],
+        substitutes: [{ openid: 'alice', nickname: '小艾' }]
+      },
+      {
+        id: 3,
+        createdAt: 1003,
+        creatorOpenid: 'alice',
+        creatorName: '小艾',
+        departDate: '2026-08-31',
+        departTime: '20:00:00',
+        passengers: [{ openid: 'alice', nickname: '小艾' }],
+        substitutes: []
+      },
+      {
+        id: 4,
+        createdAt: 1004,
+        creatorOpenid: 'alice',
+        creatorName: '小艾',
+        departDate: '2026-07-21',
+        departTime: '20:00:00',
+        status: 'cancelled',
+        passengers: [{ openid: 'alice', nickname: '小艾' }],
+        substitutes: [{ openid: 'carol', nickname: '小陈' }]
+      }
+    ]
+  };
+
+  incrementMemberMonthlyStat(data, data.users[0], 'dismissed', Date.parse('2026-07-01T00:00:00Z'));
+
+  assert.equal(getBeijingMonth(Date.parse('2026-06-30T15:59:59Z')), '2026-06');
+  assert.equal(getBeijingMonth(Date.parse('2026-06-30T16:00:00Z')), '2026-07');
+  const snapshotAt = Date.parse('2026-08-15T00:00:00Z');
+  assert.equal(captureDepartedSquadSnapshots(data, snapshotAt), true);
+  assert.equal(Object.keys(data.departedSquadSnapshots).length, 2);
+  assert.equal(data.departedSquadSnapshots['1:1001'].creator.openid, 'alice');
+  assert.deepEqual(data.departedSquadSnapshots['1:1001'].substituteMembers, [
+    { openid: 'carol', nickname: '小陈' }
+  ]);
+  assert.equal(captureDepartedSquadSnapshots(data, snapshotAt), false);
+  delete data.departedSquadSnapshots['1:1001'].creator;
+  data.squads = [];
+
+  assert.deepEqual(getMemberMonthlyStats(data, '2026-07', '2026-08'), [
+    {
+      openid: 'bob',
+      nickname: '小北',
+      createdCount: 1,
+      joinedCount: 1,
+      substituteCount: 0,
+      dismissedCount: 0,
+      totalCount: 2
+    },
+    {
+      openid: 'alice',
+      nickname: '小艾',
+      createdCount: 1,
+      joinedCount: 0,
+      substituteCount: 1,
+      dismissedCount: 1,
+      totalCount: 1
+    },
+    {
+      openid: 'carol',
+      nickname: '小陈',
+      createdCount: 0,
+      joinedCount: 0,
+      substituteCount: 0,
+      dismissedCount: 0,
+      totalCount: 0
+    }
+  ]);
+});
+
+test('member statistics migration preserves historical creators and starts substitutes from zero', () => {
+  const startedAt = Date.parse('2026-07-31T00:00:00+08:00');
+  const data = {
+    departedSquadSnapshots: {
+      '1:1001': {
+        departedAt: startedAt - 1000,
+        departMonth: '2026-07',
+        members: [{ openid: 'leader', nickname: '车头' }],
+        substituteMembers: [{ openid: 'substitute', nickname: '旧替补' }]
+      }
+    }
+  };
+
+  assert.equal(normalizeMemberStatsData(data, startedAt), true);
+  assert.equal(data.memberStatsConfig.substituteStartedAt, startedAt);
+  assert.deepEqual(data.departedSquadSnapshots['1:1001'].creator, {
+    openid: 'leader',
+    nickname: '车头'
+  });
+  assert.equal(normalizeMemberStatsData(data, startedAt + 1000), false);
+  assert.equal(data.memberStatsConfig.substituteStartedAt, startedAt);
+  assert.deepEqual(getMemberMonthlyStats(data, '2026-07', '2026-07'), [
+    {
+      openid: 'leader',
+      nickname: '车头',
+      createdCount: 1,
+      joinedCount: 0,
+      substituteCount: 0,
+      dismissedCount: 0,
+      totalCount: 1
+    }
+  ]);
 });
 
 test('group verification belongs to the current binding cycle and only root admin bypasses it', () => {
@@ -134,8 +338,48 @@ test('group verification belongs to the current binding cycle and only root admi
   assert.equal(isValidGroupVerification({ ...base, isRootAdmin: true, groupOpenGid: '', groupVerified: false, groupVerifiedAt: 0 }), true);
 });
 
+test('group verification audits retain bounded recent success and failure records', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const now = Date.parse('2026-07-28T00:00:00Z');
+  const data = {
+    groupVerificationAudits: [
+      { openid: 'old', nickname: '旧成员', attemptedAt: now - 91 * day, result: 'blocked', reason: 'group_mismatch' }
+    ]
+  };
+  const user = { openid: 'member-1', nickname: '新成员' };
+
+  appendGroupVerificationAudit(data, user, { result: 'blocked', reason: 'group_mismatch' }, now);
+  appendGroupVerificationAudit(data, user, { result: 'success', reason: 'verified' }, now + 1);
+
+  assert.deepEqual(data.groupVerificationAudits, [
+    {
+      openid: 'member-1',
+      nickname: '新成员',
+      attemptedAt: now,
+      result: 'blocked',
+      reason: 'group_mismatch'
+    },
+    {
+      openid: 'member-1',
+      nickname: '新成员',
+      attemptedAt: now + 1,
+      result: 'success',
+      reason: 'verified'
+    }
+  ]);
+  assert.equal(normalizeGroupVerificationAudits(data, now + 2), false);
+});
+
 test('group unbind clears every subscription grant including retained root admin grants', () => {
   const data = {
+    groupVerificationAudits: [
+      { openid: 'member', nickname: '成员', attemptedAt: 100, result: 'success', reason: 'verified' }
+    ],
+    memberMonthlyStats: {
+      '2026-07': {
+        member: { openid: 'member', nickname: '成员', createdCount: 1, joinedCount: 2, dismissedCount: 0 }
+      }
+    },
     settings: {
       allowedGroupOpenGid: 'group-1',
       allowedGroupBoundAt: 100,
@@ -173,4 +417,6 @@ test('group unbind clears every subscription grant including retained root admin
   assert.deepEqual(data.users[0].createdSquadIds, []);
   assert.equal('subscribedTemplateIds' in data.users[0], false);
   assert.equal('groupOpenGid' in data.users[0], false);
+  assert.equal(data.memberMonthlyStats['2026-07'].member.joinedCount, 2);
+  assert.equal(data.groupVerificationAudits.length, 1);
 });

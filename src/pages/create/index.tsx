@@ -7,6 +7,7 @@ import { requestCreateSquadSubscribes } from '@/services/subscription';
 import { cacheCurrentShareTicket, ensureAuthorizedOrRedirect, getAccessState, verifyWechatGroupAccess } from '@/services/accessControl';
 import { markPagesNeedRefresh } from '@/hooks/useFocusRefresh';
 import { Squad, UserProfile } from '@/types/squad';
+import { getSquadTitleLength, truncateSquadTitle } from '@/utils/squadTitle';
 import { showSuccessToastAndWait } from '@/utils/toast';
 import styles from './index.module.scss';
 
@@ -102,7 +103,9 @@ const CreatePage: React.FC = () => {
           const squad = await getSquadByIdApi(editSquadId);
           if (!squad) throw new Error('车队不存在');
           if (!squad.isCreator) throw new Error('只有队长可以修改车队信息');
-          if (squad.passengers.length > 1) throw new Error('车队已有成员，不支持修改信息');
+          if (squad.passengers.length > 1 || (squad.substitutes || []).length > 0) {
+            throw new Error('车队已有成员，不支持修改信息');
+          }
           setDepartDate(squad.departDate || getBeijingDate());
           setDepartTime(squad.departTime.slice(0, 5));
           setTitle(squad.title);
@@ -184,8 +187,8 @@ const CreatePage: React.FC = () => {
       Taro.showToast({ title: '发车时间必须晚于当前时间', icon: 'none' });
       return;
     }
-    if (finalTitle.length > 30) {
-      Taro.showToast({ title: '车队名称不能超过30个字符', icon: 'none' });
+    if (getSquadTitleLength(finalTitle) > 20) {
+      Taro.showToast({ title: '车队名称最多10个中文或20个英文字符', icon: 'none' });
       return;
     }
     if (finalNote.length > 120) {
@@ -320,7 +323,8 @@ const CreatePage: React.FC = () => {
 
         <View className={styles.field}>
           <Text className={styles.label}>车队名称<Text className={styles.requiredMark}>*</Text></Text>
-          <Input className={styles.input} maxlength={30} placeholder='填写排位段位要求/特殊要求等信息' placeholderClass={styles.placeholder} value={title} onInput={(event) => setTitle(String(event.detail.value))} />
+          <Input className={styles.input} maxlength={20} placeholder='填写排位段位要求/特殊要求等信息' placeholderClass={styles.placeholder} value={title} onInput={(event) => setTitle(truncateSquadTitle(String(event.detail.value)))} />
+          <Text className={styles.hint}>中文最多10个字，英文最多20个字符</Text>
         </View>
 
         <View className={styles.field}>

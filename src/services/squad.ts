@@ -6,6 +6,7 @@ import { getSquadDepartAt, getSquadStatus, isSquadDeparted } from '@/utils/squad
 
 const SQUADS_KEY = 'gangwa_squads';
 const BEIJING_OFFSET = 8 * 60 * 60 * 1000;
+export const SUBSTITUTE_CAPACITY = 3;
 
 const getBeijingDate = () => new Date(Date.now() + BEIJING_OFFSET).toISOString().slice(0, 10);
 
@@ -18,6 +19,7 @@ const codeTextMap: Record<string, string> = {
 
 const normalizeSquad = (squad: Squad): Squad => {
   const user = getCurrentUser();
+  const substitutes = Array.isArray(squad.substitutes) ? squad.substitutes : [];
   return {
     ...squad,
     code: codeTextMap[squad.code] || squad.code,
@@ -26,8 +28,12 @@ const normalizeSquad = (squad: Squad): Squad => {
     createdAt: squad.createdAt || squad.id,
     status: getSquadStatus(squad),
     isCreator: squad.creatorOpenid === user.openid,
-    isJoined: squad.passengers.some((passenger) => passenger.openid === user.openid),
+    isJoined: [...squad.passengers, ...substitutes].some((passenger) => passenger.openid === user.openid),
     passengers: squad.passengers.map((passenger) => ({
+      ...passenger,
+      isSelf: passenger.openid === user.openid
+    })),
+    substitutes: substitutes.map((passenger) => ({
       ...passenger,
       isSelf: passenger.openid === user.openid
     }))
@@ -93,7 +99,8 @@ export const createSquad = (input: CreateSquadInput): Squad => {
         role: '队长',
         isLeader: true
       }
-    ]
+    ],
+    substitutes: []
   });
 
   persist([squad, ...squads]);
@@ -107,7 +114,7 @@ export const updateSquad = (squadId: number, input: CreateSquadInput): Squad => 
   const squad = squads.find((item) => item.id === squadId);
   if (!squad) throw new Error('车队不存在');
   if (squad.creatorOpenid !== user.openid) throw new Error('只有队长可以修改车队信息');
-  if (squad.passengers.some((passenger) => passenger.openid !== user.openid)) {
+  if (squad.passengers.some((passenger) => passenger.openid !== user.openid) || squad.substitutes.length > 0) {
     throw new Error('车队已有成员，不支持修改信息');
   }
   if (isSquadDeparted(squad)) throw new Error('已发车车队不支持修改');
@@ -131,6 +138,7 @@ export interface JoinSquadInput {
   gameId: string;
   role: string;
   note?: string;
+  joinAs?: 'passenger' | 'substitute';
   subscriptionTemplateIds?: string[];
 }
 
@@ -146,8 +154,11 @@ export const joinSquad = (squadId: number, input: JoinSquadInput): Squad => {
   const squads = getSquads();
   const squad = squads.find((item) => item.id === squadId);
   if (!squad) throw new Error('车队不存在');
-  if (squad.passengers.some((item) => item.openid === user.openid)) throw new Error('你已在车队中');
+  if ([...squad.passengers, ...squad.substitutes].some((item) => item.openid === user.openid)) throw new Error('你已在车队中');
   if (isSquadDeparted(squad)) throw new Error('车队已发车，不支持加入');
+  const joinAs = input.joinAs === 'substitute' ? 'substitute' : 'passenger';
+  if (joinAs === 'passenger' && squad.passengers.length >= squad.capacity) throw new Error('正常车队已满，请选择加入替补');
+  if (joinAs === 'substitute' && squad.substitutes.length >= SUBSTITUTE_CAPACITY) throw new Error('替补位置已满');
 
   const passenger: Passenger = {
     id: Date.now(),
@@ -158,7 +169,9 @@ export const joinSquad = (squadId: number, input: JoinSquadInput): Squad => {
     note: input.note
   };
 
-  const nextSquad = normalizeSquad({ ...squad, passengers: [...squad.passengers, passenger] });
+  const nextSquad = normalizeSquad(joinAs === 'substitute'
+    ? { ...squad, substitutes: [...squad.substitutes, passenger] }
+    : { ...squad, passengers: [...squad.passengers, passenger] });
   persist(squads.map((item) => (item.id === squadId ? nextSquad : item)));
   console.info('[Squad] join squad', { squadId });
   return nextSquad;
@@ -171,11 +184,35 @@ export const leaveSquad = (squadId: number): Squad => {
   if (!squad) throw new Error('车队不存在');
   if (isSquadDeparted(squad)) throw new Error('车队已发车，不支持退出');
   if (squad.creatorOpenid === user.openid) throw new Error('发起人不能下车，请解散车队');
-  if (!squad.passengers.some((item) => item.openid === user.openid)) throw new Error('你不在该车队中');
+  if (![...squad.passengers, ...squad.substitutes].some((item) => item.openid === user.openid)) throw new Error('你不在该车队中');
 
-  const nextSquad = normalizeSquad({ ...squad, passengers: squad.passengers.filter((item) => item.openid !== user.openid) });
+  const nextSquad = normalizeSquad({
+    ...squad,
+    passengers: squad.passengers.filter((item) => item.openid !== user.openid),
+    substitutes: squad.substitutes.filter((item) => item.openid !== user.openid)
+  });
   persist(squads.map((item) => (item.id === squadId ? nextSquad : item)));
   console.info('[Squad] leave squad', { squadId });
+  return nextSquad;
+};
+
+export const removeSquadMember = (squadId: number, memberId: number): Squad => {
+  const user = getCurrentUser();
+  if (user.role !== 'admin' && !user.isRootAdmin) throw new Error('需要管理员权限');
+  const squads = getSquads();
+  const squad = squads.find((item) => item.id === squadId);
+  if (!squad) throw new Error('车队不存在');
+  if (isSquadDeparted(squad)) throw new Error('已发车车队不支持删除成员');
+  const member = [...squad.passengers, ...squad.substitutes].find((item) => item.id === memberId);
+  if (!member) throw new Error('成员不存在');
+  if (member.isLeader || member.openid === squad.creatorOpenid) throw new Error('不能删除车头');
+
+  const nextSquad = normalizeSquad({
+    ...squad,
+    passengers: squad.passengers.filter((item) => item.id !== memberId),
+    substitutes: squad.substitutes.filter((item) => item.id !== memberId)
+  });
+  persist(squads.map((item) => (item.id === squadId ? nextSquad : item)));
   return nextSquad;
 };
 
@@ -185,21 +222,23 @@ export const updatePassengerInfo = (squadId: number, input: UpdatePassengerInfoI
   const squad = squads.find((item) => item.id === squadId);
   if (!squad) throw new Error('车队不存在');
   if (isSquadDeparted(squad)) throw new Error('车队已发车，不支持修改上车资料');
-  if (!squad.passengers.some((item) => item.openid === user.openid)) throw new Error('你不在该车队中');
+  if (![...squad.passengers, ...squad.substitutes].some((item) => item.openid === user.openid)) throw new Error('你不在该车队中');
 
   const nextNote = input.note?.trim();
+  const updateMember = (passenger: Passenger) => {
+    if (passenger.openid !== user.openid) return passenger;
+    const nextPassenger = { ...passenger };
+    nextPassenger.nickname = input.nickname.trim();
+    nextPassenger.gameId = input.gameId.trim();
+    nextPassenger.role = input.role.trim();
+    if (nextNote) nextPassenger.note = nextNote;
+    else delete nextPassenger.note;
+    return nextPassenger;
+  };
   const nextSquad = normalizeSquad({
     ...squad,
-    passengers: squad.passengers.map((passenger) => {
-      if (passenger.openid !== user.openid) return passenger;
-      const nextPassenger = { ...passenger };
-      nextPassenger.nickname = input.nickname.trim();
-      nextPassenger.gameId = input.gameId.trim();
-      nextPassenger.role = input.role.trim();
-      if (nextNote) nextPassenger.note = nextNote;
-      else delete nextPassenger.note;
-      return nextPassenger;
-    })
+    passengers: squad.passengers.map(updateMember),
+    substitutes: squad.substitutes.map(updateMember)
   });
   persist(squads.map((item) => (item.id === squadId ? nextSquad : item)));
   return nextSquad;
@@ -211,7 +250,9 @@ export const dismissSquad = (squadId: number): void => {
   const squad = squads.find((item) => item.id === squadId);
   if (!squad) throw new Error('车队不存在');
   if (isSquadDeparted(squad)) throw new Error('车队已发车，不支持解散');
-  if (squad.creatorOpenid !== user.openid) throw new Error('只有发起人可以解散车队');
+  if (squad.creatorOpenid !== user.openid && user.role !== 'admin' && !user.isRootAdmin) {
+    throw new Error('只有发起人或管理员可以解散车队');
+  }
 
   persist(squads.filter((item) => item.id !== squadId));
   console.info('[Squad] dismiss squad', { squadId });
@@ -223,6 +264,9 @@ export const syncNicknameInSquads = (openid: string, nickname: string, gameId?: 
     creatorName: squad.creatorOpenid === openid ? nickname : squad.creatorName,
     creatorGameId: squad.creatorOpenid === openid ? (gameId ?? squad.creatorGameId) : squad.creatorGameId,
     passengers: squad.passengers.map((passenger) => (
+      passenger.openid === openid ? { ...passenger, nickname, gameId: gameId ?? passenger.gameId } : passenger
+    )),
+    substitutes: squad.substitutes.map((passenger) => (
       passenger.openid === openid ? { ...passenger, nickname, gameId: gameId ?? passenger.gameId } : passenger
     ))
   }));

@@ -32,6 +32,11 @@
   justify-content: space-between;
 }
 
+.capacityLine {
+  justify-content: flex-start;
+  gap: 12rpx;
+}
+
 .headerTop {
   align-items: flex-start;
   gap: 16rpx;
@@ -104,14 +109,22 @@
 
 .capacityText {
   color: $color-text-primary;
-  font-size: 34rpx;
+  font-size: 28rpx;
   font-weight: $font-weight-bold;
+  line-height: 1;
 }
 
 .capacityLabel {
   color: $color-text-tertiary;
   font-size: 22rpx;
   font-weight: $font-weight-semibold;
+}
+
+.substituteCount {
+  margin-left: auto;
+  color: $color-success;
+  font-size: 22rpx;
+  font-weight: $font-weight-bold;
 }
 
 .restText {
@@ -134,6 +147,10 @@
 
 .crewCard {
   padding: 8rpx 20rpx;
+}
+
+.substituteCard {
+  border-color: rgba(62, 207, 142, 0.34);
 }
 
 .crewItem,
@@ -204,6 +221,20 @@
   font-weight: $font-weight-bold;
   border: 1rpx solid rgba(255, 70, 85, 0.5);
   background: rgba(255, 70, 85, 0.1);
+}
+
+.removeMemberButton {
+  @include button-reset;
+  flex-shrink: 0;
+  min-width: 82rpx;
+  height: 42rpx;
+  margin-left: 8rpx;
+  padding: 0 12rpx;
+  color: $color-primary;
+  font-size: 20rpx;
+  font-weight: $font-weight-bold;
+  border: 1rpx solid rgba(255, 70, 85, 0.5);
+  background: rgba(255, 70, 85, 0.08);
 }
 
 .editIcon {
@@ -365,10 +396,21 @@
   background: $color-primary;
 }
 
+.primaryButtonDisabled {
+  color: $color-text-secondary;
+  background: rgba(255, 70, 85, 0.52);
+  opacity: 0.72;
+}
+
 .secondaryButton {
   color: $color-text-secondary;
   border: 1rpx solid $color-border;
   background: $color-bg-card;
+}
+
+.secondaryButtonDisabled {
+  color: $color-text-disabled;
+  opacity: 0.62;
 }
 
 .editButton {
