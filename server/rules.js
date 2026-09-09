@@ -53,6 +53,8 @@ const getSquadMembers = (squad) => [
   ...(Array.isArray(squad?.substitutes) ? squad.substitutes : [])
 ];
 
+const isRankedSquad = (squad) => Array.isArray(squad?.tags) && squad.tags.includes('排位车');
+
 const getTodayRiderCount = (squads, today) => {
   const riderOpenids = new Set();
   (Array.isArray(squads) ? squads : []).forEach((squad) => {
@@ -532,6 +534,7 @@ module.exports = {
   incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
   isProtectedSquadLeader,
+  isRankedSquad,
   isSquadHistoryEligible,
   isValidGroupVerification,
   isValidSubscribePhrase,

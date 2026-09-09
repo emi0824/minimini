@@ -20,6 +20,7 @@ const {
   incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
   isProtectedSquadLeader,
+  isRankedSquad,
   isValidGroupVerification,
   normalizeMemberStatsData,
   normalizeSquadCapacity,
@@ -1232,6 +1233,9 @@ const server = http.createServer(async (req, res) => {
         const user = requireActiveUser(req, data);
         const nextSquad = findSquad(data, Number(joinMatch[1]));
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
+        if (isRankedSquad(nextSquad) && !userRole) {
+          throw Object.assign(new Error('排位车请填写段位/位置'), { status: 400 });
+        }
         const substitutes = Array.isArray(nextSquad.substitutes) ? nextSquad.substitutes : [];
         const joinSeatError = getSquadJoinSeatError(nextSquad, user.openid, joinAs);
         if (joinSeatError) throw Object.assign(new Error(joinSeatError), { status: 400 });
@@ -1344,6 +1348,9 @@ const server = http.createServer(async (req, res) => {
         const user = requireActiveUser(req, data);
         const squad = findSquad(data, Number(passengerMeMatch[1]));
         if (!squad) throw Object.assign(new Error('车队不存在'), { status: 404 });
+        if (isRankedSquad(squad) && !nextRole) {
+          throw Object.assign(new Error('排位车请填写段位/位置'), { status: 400 });
+        }
         if (isSquadDeparted(squad)) throw Object.assign(new Error('车队已发车，不支持修改上车资料'), { status: 400 });
         if (![...squad.passengers, ...(squad.substitutes || [])].some((passenger) => passenger.openid === user.openid)) {
           throw Object.assign(new Error('你不在该车队中'), { status: 403 });

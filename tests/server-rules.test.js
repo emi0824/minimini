@@ -30,6 +30,7 @@ const {
   incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
   isProtectedSquadLeader,
+  isRankedSquad,
   isSquadHistoryEligible,
   isValidGroupVerification,
   isValidSubscribePhrase,
@@ -94,6 +95,12 @@ test('squad title length counts ASCII as one and non-ASCII as two', () => {
   assert.equal(getSquadTitleLength('一二三四五六七八九十'), 20);
   assert.equal(getSquadTitleLength('一二三四五六七八九十一'), 22);
   assert.equal(getSquadTitleLength('排位ABC123'), 10);
+});
+
+test('ranked squad detection follows the 排位车 tag', () => {
+  assert.equal(isRankedSquad({ tags: ['排位车', '必须准时'] }), true);
+  assert.equal(isRankedSquad({ tags: ['匹配车'] }), false);
+  assert.equal(isRankedSquad({}), false);
 });
 
 test('atomic file writes replace complete content and restrict permissions', () => {
