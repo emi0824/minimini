@@ -3,6 +3,16 @@ const SUBSCRIBE_STATUS_PHRASES = Object.freeze({
   departingSoon: '即将发车'
 });
 const SUBSTITUTE_CAPACITY = 3;
+const MIN_SQUAD_CAPACITY = 2;
+const MAX_SQUAD_CAPACITY = 20;
+
+const normalizeSquadCapacity = (value) => {
+  const next = Number(value);
+  if (!Number.isInteger(next) || next < MIN_SQUAD_CAPACITY || next > MAX_SQUAD_CAPACITY) {
+    throw new Error(`队伍人数必须是 ${MIN_SQUAD_CAPACITY} 到 ${MAX_SQUAD_CAPACITY} 的整数`);
+  }
+  return next;
+};
 
 const isValidSubscribePhrase = (value) => (
   typeof value === 'string'
@@ -502,6 +512,8 @@ const clearGroupScopedData = (data, isAdminUser, clearedAt = Date.now()) => {
 };
 
 module.exports = {
+  MAX_SQUAD_CAPACITY,
+  MIN_SQUAD_CAPACITY,
   SUBSCRIBE_STATUS_PHRASES,
   SUBSTITUTE_CAPACITY,
   SQUAD_HISTORY_START_AT,
@@ -524,6 +536,7 @@ module.exports = {
   isValidGroupVerification,
   isValidSubscribePhrase,
   normalizeMemberStatsData,
+  normalizeSquadCapacity,
   normalizeSquadHistoryData,
   normalizeGroupVerificationAudits,
   syncSquadHistoryRecord,

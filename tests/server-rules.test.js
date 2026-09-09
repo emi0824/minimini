@@ -10,6 +10,8 @@ const {
   hasSubscriptionGrant
 } = require('../server/subscription-grants');
 const {
+  MAX_SQUAD_CAPACITY,
+  MIN_SQUAD_CAPACITY,
   SUBSCRIBE_STATUS_PHRASES,
   SUBSTITUTE_CAPACITY,
   SQUAD_HISTORY_START_AT,
@@ -32,11 +34,22 @@ const {
   isValidGroupVerification,
   isValidSubscribePhrase,
   normalizeMemberStatsData,
+  normalizeSquadCapacity,
   normalizeSquadHistoryData,
   normalizeGroupVerificationAudits,
   syncSquadHistoryRecord,
   shouldNotifySquadFull
 } = require('../server/rules');
+
+test('squad capacity accepts integers from 2 through 20', () => {
+  assert.equal(MIN_SQUAD_CAPACITY, 2);
+  assert.equal(MAX_SQUAD_CAPACITY, 20);
+  assert.equal(normalizeSquadCapacity(2), 2);
+  assert.equal(normalizeSquadCapacity('20'), 20);
+  assert.throws(() => normalizeSquadCapacity(1), /队伍人数必须是 2 到 20 的整数/);
+  assert.throws(() => normalizeSquadCapacity(21), /队伍人数必须是 2 到 20 的整数/);
+  assert.throws(() => normalizeSquadCapacity(5.5), /队伍人数必须是 2 到 20 的整数/);
+});
 
 test('subscription status phrases satisfy WeChat phrase constraints', () => {
   assert.deepEqual(SUBSCRIBE_STATUS_PHRASES, {

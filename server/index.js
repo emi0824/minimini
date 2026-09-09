@@ -22,6 +22,7 @@ const {
   isProtectedSquadLeader,
   isValidGroupVerification,
   normalizeMemberStatsData,
+  normalizeSquadCapacity,
   normalizeGroupVerificationAudits,
   normalizeSquadHistoryData,
   syncSquadHistoryRecord,
@@ -438,11 +439,7 @@ const departTime = (value) => {
   if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(next)) throw new Error('发车时间格式应为 HH:mm:ss');
   return next;
 };
-const capacity = (value) => {
-  const next = Number(value);
-  if (!Number.isInteger(next) || next < 2 || next > 10) throw new Error('队伍人数必须是 2 到 10 的整数');
-  return next;
-};
+const capacity = normalizeSquadCapacity;
 const tags = (value) => {
   if (!Array.isArray(value)) return [];
   return Array.from(new Set(value.map((item) => text(String(item), '标签', 12, { required: false })).filter((item) => SQUAD_TAG_SET.has(item)))).slice(0, 6);
