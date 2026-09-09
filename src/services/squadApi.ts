@@ -11,6 +11,7 @@ import {
   joinSquad,
   JoinSquadInput,
   leaveSquad,
+  removeSquadMember,
   syncNicknameInSquads,
   UpdatePassengerInfoInput,
   updatePassengerInfo,
@@ -25,6 +26,7 @@ import {
   getRemoteSquads,
   joinRemoteSquad,
   leaveRemoteSquad,
+  removeRemoteSquadMember,
   updateRemotePassengerInfo,
   updateRemoteProfile,
   updateRemoteNickname,
@@ -125,6 +127,14 @@ export const leaveSquadApi = async (squadId: number): Promise<Squad> => {
     return leaveRemoteSquad(squadId);
   }
   return leaveSquad(squadId);
+};
+
+export const removeSquadMemberApi = async (squadId: number, memberId: number): Promise<Squad> => {
+  if (isRemoteApiEnabled()) {
+    await ensureActiveAccess();
+    return removeRemoteSquadMember(squadId, memberId);
+  }
+  return removeSquadMember(squadId, memberId);
 };
 
 export const updatePassengerInfoApi = async (squadId: number, input: UpdatePassengerInfoInput): Promise<PassengerInfoResult> => {

@@ -26,6 +26,7 @@ export interface Squad {
   status: SquadStatus;
   createdAt?: number;
   passengers: Passenger[];
+  substitutes: Passenger[];
   isJoined?: boolean;
   isCreator?: boolean;
 }

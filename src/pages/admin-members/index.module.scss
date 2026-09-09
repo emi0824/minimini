@@ -1,0 +1,181 @@
+@use '@/styles/variables.scss' as *;
+
+.page {
+  min-height: 100vh;
+  padding: 24rpx $page-padding 48rpx;
+  background:
+    radial-gradient(circle at 100% 0%, rgba(255, 70, 85, 0.16), transparent 32%),
+    $color-bg-page;
+}
+
+.summary,
+.toolbar,
+.memberCard,
+.stateCard {
+  border: 1rpx solid $color-border;
+  background: $color-bg-card;
+}
+
+.summary {
+  padding: 28rpx 24rpx;
+  clip-path: polygon(24rpx 0, 100% 0, 100% calc(100% - 24rpx), calc(100% - 24rpx) 100%, 0 100%, 0 24rpx);
+}
+
+.kicker,
+.title,
+.meta,
+.memberName,
+.memberMeta,
+.disabledReason,
+.stateText,
+.errorText {
+  display: block;
+}
+
+.kicker {
+  color: $color-primary;
+  font-size: 20rpx;
+  font-weight: $font-weight-bold;
+  letter-spacing: 4rpx;
+}
+
+.title {
+  margin-top: 10rpx;
+  color: $color-text-primary;
+  font-size: 38rpx;
+  font-weight: 800;
+}
+
+.meta,
+.memberMeta {
+  margin-top: 8rpx;
+  color: $color-text-tertiary;
+  font-size: 22rpx;
+}
+
+.toolbar {
+  margin-top: 20rpx;
+  padding: 18rpx;
+}
+
+.searchInput {
+  height: 72rpx;
+  padding: 0 18rpx;
+  color: $color-text-primary;
+  font-size: 25rpx;
+  border: 1rpx solid $color-border;
+  background: #172331;
+}
+
+.filters {
+  display: flex;
+  gap: 14rpx;
+  margin-top: 16rpx;
+}
+
+.filter,
+.filterActive {
+  padding: 10rpx 18rpx;
+  color: $color-text-tertiary;
+  font-size: 22rpx;
+  border: 1rpx solid $color-border;
+}
+
+.filterActive {
+  color: $color-primary;
+  border-color: rgba(255, 70, 85, 0.55);
+  background: rgba(255, 70, 85, 0.1);
+}
+
+.memberCard {
+  display: flex;
+  align-items: center;
+  gap: 18rpx;
+  margin-top: 16rpx;
+  padding: 22rpx 18rpx;
+}
+
+.memberInfo {
+  flex: 1;
+  min-width: 0;
+}
+
+.nameLine {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+}
+
+.memberName {
+  min-width: 0;
+  color: $color-text-primary;
+  font-size: 28rpx;
+  font-weight: $font-weight-semibold;
+  @include text-ellipsis;
+}
+
+.statusEnabled,
+.statusDisabled {
+  flex-shrink: 0;
+  padding: 5rpx 10rpx;
+  font-size: 19rpx;
+  border: 1rpx solid $color-border;
+}
+
+.statusEnabled {
+  color: $color-success;
+}
+
+.statusDisabled,
+.disabledReason {
+  color: $color-primary;
+}
+
+.disabledReason {
+  margin-top: 8rpx;
+  font-size: 21rpx;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 10rpx;
+}
+
+.actionButton,
+.retryButton {
+  @include button-reset;
+  min-width: 126rpx;
+  height: 52rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: $color-primary;
+  font-size: 22rpx;
+  font-weight: $font-weight-bold;
+  border: 1rpx solid rgba(255, 70, 85, 0.45);
+  background: rgba(255, 70, 85, 0.08);
+}
+
+.stateText {
+  padding: 48rpx 20rpx;
+  color: $color-text-tertiary;
+  font-size: 24rpx;
+  text-align: center;
+}
+
+.stateCard {
+  margin-top: 18rpx;
+  padding: 28rpx 20rpx;
+}
+
+.errorText {
+  color: $color-primary;
+  font-size: 24rpx;
+  text-align: center;
+}
+
+.retryButton {
+  margin: 22rpx auto 0;
+}

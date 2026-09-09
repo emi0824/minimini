@@ -355,6 +355,10 @@
   clip-path: polygon(28rpx 0, 100% 0, 100% calc(100% - 28rpx), calc(100% - 28rpx) 100%, 0 100%, 0 28rpx);
 }
 
+.authChoiceModal {
+  padding: 34rpx 32rpx;
+}
+
 .accessTitle,
 .accessDesc {
   display: block;
@@ -380,6 +384,47 @@
   margin-top: 32rpx;
 }
 
+.guestEntryButton {
+  @include button-reset;
+  width: 100%;
+  height: 72rpx;
+  margin-top: 18rpx;
+  color: $color-text-secondary;
+  font-size: 26rpx;
+  font-weight: $font-weight-bold;
+  border: 1rpx solid rgba(236, 232, 225, 0.22);
+  background: rgba(23, 35, 49, 0.82);
+}
+
+.guestEntryPrimary,
+.authContinueButton {
+  @include button-reset;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: $font-weight-bold;
+  border-radius: 0;
+}
+
+.guestEntryPrimary {
+  width: 100%;
+  height: 84rpx;
+  color: $color-text-primary;
+  font-size: 28rpx;
+  background: $color-primary;
+  clip-path: polygon(20rpx 0, 100% 0, 100% calc(100% - 20rpx), calc(100% - 20rpx) 100%, 0 100%, 0 20rpx);
+}
+
+.authContinueButton {
+  width: 92%;
+  height: 72rpx;
+  margin: 18rpx auto 0;
+  color: $color-text-secondary;
+  font-size: 26rpx;
+  border: 1rpx solid rgba(236, 232, 225, 0.22);
+  background: rgba(23, 35, 49, 0.82);
+}
+
 .customTabBar {
   position: fixed;
   left: 0;
@@ -392,6 +437,40 @@
   gap: 20rpx;
   background: rgba(15, 25, 35, 0.98);
   border-top: 1rpx solid rgba(236, 232, 225, 0.08);
+}
+
+.copySquadsFloatButton {
+  @include button-reset;
+  position: fixed;
+  z-index: 45;
+  right: 28rpx;
+  bottom: calc(136rpx + env(safe-area-inset-bottom));
+  width: 100rpx;
+  height: 100rpx;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4rpx;
+  color: $color-text-primary;
+  font-size: 22rpx;
+  font-weight: $font-weight-bold;
+  line-height: 1.2;
+  border: 2rpx solid rgba(62, 207, 142, 0.72);
+  border-radius: 50%;
+  background: #172331;
+  box-shadow: 0 10rpx 28rpx rgba(0, 0, 0, 0.42);
+
+  &:active {
+    opacity: 0.88;
+    transform: scale(0.96);
+  }
+}
+
+.copyButtonText {
+  display: block;
+  letter-spacing: 1rpx;
 }
 
 .customTab,
@@ -419,6 +498,7 @@
   min-height: 100vh;
   padding: 64rpx;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   background: $color-bg-page;
@@ -430,4 +510,9 @@
   font-weight: $font-weight-bold;
   line-height: 1.6;
   text-align: center;
+}
+
+.bindingPendingPage .guestEntryButton {
+  max-width: 420rpx;
+  margin-top: 36rpx;
 }

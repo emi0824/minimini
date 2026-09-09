@@ -7,10 +7,26 @@ const net = require('net');
 const { writeFileAtomic } = require('./persistence');
 const {
   SUBSCRIBE_STATUS_PHRASES,
+  appendGroupVerificationAudit,
   buildSquadFullMessage,
+  captureDepartedSquadSnapshots,
   clearGroupScopedData,
+  finalizeSquadHistoryRecord,
+  getBeijingMonth,
+  getMemberMonthlyStats,
+  getSquadJoinSeatError,
+  getSquadTitleLength,
+  getTodayRiderCount,
+  incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
+  isProtectedSquadLeader,
+  isRankedSquad,
   isValidGroupVerification,
+  normalizeMemberStatsData,
+  normalizeSquadCapacity,
+  normalizeGroupVerificationAudits,
+  normalizeSquadHistoryData,
+  syncSquadHistoryRecord,
   shouldNotifySquadFull
 } = require('./rules');
 const {
@@ -110,6 +126,13 @@ const sessionKeyCache = new Map();
 
 const initialData = {
   users: [],
+  memberMonthlyStats: {},
+  squadHistory: {},
+  memberStatsConfig: {
+    substituteStartedAt: Date.now()
+  },
+  departedSquadSnapshots: {},
+  groupVerificationAudits: [],
   squads: [
     {
       id: 1,
@@ -202,6 +225,13 @@ const readData = () => {
   const data = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
   data.users = Array.isArray(data.users) ? data.users : [];
   let changed = false;
+  if (!data.memberMonthlyStats || typeof data.memberMonthlyStats !== 'object' || Array.isArray(data.memberMonthlyStats)) {
+    data.memberMonthlyStats = {};
+    changed = true;
+  }
+  if (normalizeSquadHistoryData(data)) changed = true;
+  if (normalizeMemberStatsData(data)) changed = true;
+  if (normalizeGroupVerificationAudits(data)) changed = true;
   data.users.forEach((user) => {
     delete user.sessionKey;
     if (user.subscribedTemplateIds) {
@@ -229,7 +259,11 @@ const readData = () => {
       changed = true;
     }
     squad.passengers = Array.isArray(squad.passengers) ? squad.passengers : [];
-    squad.passengers.forEach((passenger) => {
+    if (!Array.isArray(squad.substitutes)) {
+      squad.substitutes = [];
+      changed = true;
+    }
+    [...squad.passengers, ...squad.substitutes].forEach((passenger) => {
       if (typeof passenger.gameId !== 'string') {
         const user = data.users.find((item) => item.openid === passenger.openid);
         passenger.gameId = user?.gameId || '';
@@ -237,6 +271,7 @@ const readData = () => {
       }
     });
   });
+  if (captureDepartedSquadSnapshots(data)) changed = true;
   const activeSquads = data.squads.filter((squad) => squadDepartAt(squad) + SQUAD_RETENTION_MS > Date.now());
   if (activeSquads.length !== data.squads.length) {
     const activeIds = new Set(activeSquads.map((squad) => squad.id));
@@ -386,6 +421,13 @@ const text = (value, field, maxLength, { required = true } = {}) => {
 
 const nickname = (value) => text(value || '未命名成员', '昵称', 20);
 const gameId = (value, { required = true } = {}) => text(value || '', '游戏ID', 40, { required });
+const squadTitle = (value) => {
+  const next = text(value, '车队名称', 20);
+  if (getSquadTitleLength(next) > 20) {
+    throw new Error('车队名称最多10个中文或20个英文字符');
+  }
+  return next;
+};
 const getBeijingDate = () => new Date(Date.now() + BEIJING_OFFSET).toISOString().slice(0, 10);
 const departDate = (value) => {
   const next = text(value || getBeijingDate(), '发车日期', 10);
@@ -398,11 +440,7 @@ const departTime = (value) => {
   if (!/^([01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(next)) throw new Error('发车时间格式应为 HH:mm:ss');
   return next;
 };
-const capacity = (value) => {
-  const next = Number(value);
-  if (!Number.isInteger(next) || next < 2 || next > 10) throw new Error('队伍人数必须是 2 到 10 的整数');
-  return next;
-};
+const capacity = normalizeSquadCapacity;
 const tags = (value) => {
   if (!Array.isArray(value)) return [];
   return Array.from(new Set(value.map((item) => text(String(item), '标签', 12, { required: false })).filter((item) => SQUAD_TAG_SET.has(item)))).slice(0, 6);
@@ -415,11 +453,13 @@ const subscriptionTemplateIds = (value, allowedTemplateIds = SUBSCRIBE_TEMPLATE_
 
 const normalizeSquad = (squad) => {
   const passengers = Array.isArray(squad.passengers) ? squad.passengers : [];
+  const substitutes = Array.isArray(squad.substitutes) ? squad.substitutes : [];
   const squadTags = Array.isArray(squad.tags) ? squad.tags : [];
   const squadCapacity = capacity(squad.capacity || 5);
   return {
     ...squad,
     passengers,
+    substitutes,
     tags: squadTags,
     departDate: squad.departDate || getBeijingDate(),
     capacity: squadCapacity,
@@ -454,8 +494,13 @@ const publicSquad = (squad, viewerOpenid = '') => {
     ...rest,
     departTime: publicDepartTime(rest.departTime),
     isCreator: Boolean(viewerOpenid && creatorOpenid === viewerOpenid),
-    isJoined: Boolean(viewerOpenid && normalized.passengers.some((passenger) => passenger.openid === viewerOpenid)),
+    isJoined: Boolean(viewerOpenid && [...normalized.passengers, ...normalized.substitutes]
+      .some((passenger) => passenger.openid === viewerOpenid)),
     passengers: normalized.passengers.map(({ openid, ...passenger }) => ({
+      ...passenger,
+      isSelf: Boolean(viewerOpenid && openid === viewerOpenid)
+    })),
+    substitutes: normalized.substitutes.map(({ openid, ...passenger }) => ({
       ...passenger,
       isSelf: Boolean(viewerOpenid && openid === viewerOpenid)
     }))
@@ -605,13 +650,23 @@ const requireRootAdmin = (req, data) => {
 
 const syncUserProfileInSquads = (data, userOpenid, nextNickname, nextGameId) => {
   data.squads.forEach((squad) => {
+    let changed = false;
     if (squad.creatorOpenid === userOpenid) {
       squad.creatorName = nextNickname;
       squad.creatorGameId = nextGameId;
+      changed = true;
     }
-    squad.passengers = squad.passengers.map((passenger) => (
-      passenger.openid === userOpenid ? { ...passenger, nickname: nextNickname, gameId: nextGameId } : passenger
-    ));
+    squad.passengers = squad.passengers.map((passenger) => {
+      if (passenger.openid !== userOpenid) return passenger;
+      changed = true;
+      return { ...passenger, nickname: nextNickname, gameId: nextGameId };
+    });
+    squad.substitutes = (squad.substitutes || []).map((passenger) => {
+      if (passenger.openid !== userOpenid) return passenger;
+      changed = true;
+      return { ...passenger, nickname: nextNickname, gameId: nextGameId };
+    });
+    if (changed) syncSquadHistoryRecord(data, squad);
   });
 };
 
@@ -624,6 +679,8 @@ const getNicknameFromSquads = (data, userOpenid) => {
   for (const squad of data.squads) {
     const passenger = squad.passengers.find((item) => item.openid === userOpenid && item.nickname && item.nickname !== '未命名成员');
     if (passenger) return passenger.nickname;
+    const substitute = (squad.substitutes || []).find((item) => item.openid === userOpenid && item.nickname && item.nickname !== '未命名成员');
+    if (substitute) return substitute.nickname;
     if (squad.creatorOpenid === userOpenid && squad.creatorName && squad.creatorName !== '未命名成员') return squad.creatorName;
   }
   return '';
@@ -710,7 +767,7 @@ const notifyStatusChanged = (dataSnapshot, userOpenid, squad, thing) => sendSubs
   page: `/pages/detail/index?id=${squad.id}`,
   data: {
     phrase21: { value: thing },
-    thing1: { value: squad.title.slice(0, 20) }
+    thing1: { value: String(squad.creatorName || '未命名成员').slice(0, 20) }
   }
 });
 
@@ -743,7 +800,11 @@ const runScheduledMaintenance = async () => {
       squad.reminderAttemptCount = Number(squad.reminderAttemptCount || 0) + 1;
       reminders.push({
         squad: normalizeSquad(squad),
-        recipients: Array.from(new Set(squad.passengers.map((passenger) => passenger.openid).filter(Boolean)))
+        recipients: Array.from(new Set(
+          [...squad.passengers, ...(squad.substitutes || [])]
+            .map((passenger) => passenger.openid)
+            .filter(Boolean)
+        ))
       });
     });
     return { reminders, dataSnapshot: JSON.parse(JSON.stringify(data)) };
@@ -800,6 +861,7 @@ const server = http.createServer(async (req, res) => {
       const user = requireActiveUser(req, data);
       ok(res, {
         user: publicUserWithAccess(data, user),
+        todayRiderCount: getTodayRiderCount(data.squads, getBeijingDate()),
         squads: sortSquadsSmart(data.squads).map((squad) => publicSquad(squad, user.openid))
       });
       return;
@@ -846,20 +908,42 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/users/me/group-verify' && req.method === 'POST') {
       checkRateLimit(req, 'write', 30, 60 * 1000);
       const body = await parseBody(req);
-      const result = await withWriteLock((data) => {
+      const verification = await withWriteLock((data) => {
         const user = requireActiveUser(req, data, { requireGroup: false });
+        const attemptedAt = Date.now();
+        const failVerification = (message, status, reason, result = 'blocked') => {
+          appendGroupVerificationAudit(data, user, { result, reason }, attemptedAt);
+          return { error: Object.assign(new Error(message), { status }) };
+        };
         const session = sessionKeyCache.get(user.openid);
-        if (!session || Date.now() > session.expiresAt) throw Object.assign(new Error('请重新登录后验证微信群'), { status: 400 });
-        const groupOpenGid = decryptWechatData(session.sessionKey, text(body.encryptedData, '群加密数据', 4096), text(body.iv, '群加密向量', 256));
+        if (!session || attemptedAt > session.expiresAt) {
+          return failVerification('请重新登录后验证微信群', 400, 'session_expired', 'failed');
+        }
+        let groupOpenGid;
+        try {
+          groupOpenGid = decryptWechatData(
+            session.sessionKey,
+            text(body.encryptedData, '群加密数据', 4096),
+            text(body.iv, '群加密向量', 256)
+          );
+        } catch (error) {
+          return failVerification(error.message || '微信群信息解析失败', 400, 'decrypt_failed', 'failed');
+        }
         const allowedGroupOpenGid = getAllowedGroupOpenGid(data);
-        if (!allowedGroupOpenGid) throw Object.assign(new Error('请等待管理页绑定微信群'), { status: 403 });
-        if (allowedGroupOpenGid && groupOpenGid !== allowedGroupOpenGid) throw Object.assign(new Error('不在允许的微信群内'), { status: 403 });
+        if (!allowedGroupOpenGid) {
+          return failVerification('请等待管理页绑定微信群', 403, 'group_not_bound');
+        }
+        if (groupOpenGid !== allowedGroupOpenGid) {
+          return failVerification('不在允许的微信群内', 403, 'group_mismatch');
+        }
         user.groupOpenGid = groupOpenGid;
         user.groupVerified = true;
-        user.groupVerifiedAt = Date.now();
-        return { user: publicUserWithAccess(data, user), groupOpenGid };
+        user.groupVerifiedAt = attemptedAt;
+        appendGroupVerificationAudit(data, user, { result: 'success', reason: 'verified' }, attemptedAt);
+        return { data: { user: publicUserWithAccess(data, user), groupOpenGid } };
       });
-      ok(res, result);
+      if (verification.error) throw verification.error;
+      ok(res, verification.data);
       return;
     }
 
@@ -867,6 +951,27 @@ const server = http.createServer(async (req, res) => {
       const data = readData();
       const admin = requireAdmin(req, data);
       ok(res, data.users.filter((user) => user.openid !== admin.openid && !adminOpenids.has(user.openid) && user.nickname !== '未命名成员').map(publicUser));
+      return;
+    }
+
+    if (pathname === '/api/admin/stats/members' && req.method === 'GET') {
+      const data = readData();
+      requireAdmin(req, data);
+      const legacyMonth = url.searchParams.get('month');
+      const startMonth = url.searchParams.get('startMonth') || legacyMonth || getBeijingMonth();
+      const endMonth = url.searchParams.get('endMonth') || legacyMonth || startMonth;
+      const monthPattern = /^\d{4}-(0[1-9]|1[0-2])$/;
+      if (!monthPattern.test(startMonth) || !monthPattern.test(endMonth)) {
+        throw Object.assign(new Error('统计月份格式错误'), { status: 400 });
+      }
+      if (startMonth > endMonth) {
+        throw Object.assign(new Error('开始月份不能晚于结束月份'), { status: 400 });
+      }
+      ok(res, {
+        startMonth,
+        endMonth,
+        members: getMemberMonthlyStats(data, startMonth, endMonth)
+      });
       return;
     }
 
@@ -979,7 +1084,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/squads' && req.method === 'POST') {
       checkRateLimit(req, 'write', 30, 60 * 1000);
       const body = await parseBody(req);
-      const squadTitle = text(body.title, '车队名称', 30);
+      const nextSquadTitle = squadTitle(body.title);
       const squadDepartDate = departDate(body.departDate);
       const squadDepartTime = departTime(body.departTime);
       const squadCapacity = capacity(body.capacity || 5);
@@ -998,7 +1103,7 @@ const server = http.createServer(async (req, res) => {
         const createdAt = Date.now();
         const nextSquad = normalizeSquad({
           id,
-          title: squadTitle,
+          title: nextSquadTitle,
           code: '自定义车队',
           creatorOpenid: user.openid,
           creatorName: user.nickname,
@@ -1013,6 +1118,7 @@ const server = http.createServer(async (req, res) => {
           passengers: [{ id: createdAt, openid: user.openid, nickname: user.nickname, gameId: user.gameId, role: '队长', isLeader: true }]
         });
         data.squads.unshift(nextSquad);
+        syncSquadHistoryRecord(data, nextSquad, createdAt);
         user.createdSquadIds = Array.from(new Set([...(user.createdSquadIds || []), id]));
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), id]));
         addSubscriptionGrants(user, requestedSubscriptionTemplateIds, id, SUBSCRIBE_TEMPLATE_ID_SET);
@@ -1035,7 +1141,7 @@ const server = http.createServer(async (req, res) => {
     if (squadMatch && req.method === 'PUT') {
       checkRateLimit(req, 'write', 30, 60 * 1000);
       const body = await parseBody(req);
-      const squadTitle = text(body.title, '车队名称', 30);
+      const nextSquadTitle = squadTitle(body.title);
       const squadDepartDate = departDate(body.departDate);
       const squadDepartTime = departTime(body.departTime);
       const squadCapacity = capacity(body.capacity || 5);
@@ -1050,17 +1156,21 @@ const server = http.createServer(async (req, res) => {
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
         if (nextSquad.creatorOpenid !== user.openid) throw Object.assign(new Error('只有队长可以修改车队信息'), { status: 403 });
         if (isSquadDeparted(nextSquad)) throw Object.assign(new Error('已发车车队不支持修改'), { status: 400 });
-        if (nextSquad.passengers.some((passenger) => passenger.openid !== user.openid)) {
+        if (
+          nextSquad.passengers.some((passenger) => passenger.openid !== user.openid)
+          || (nextSquad.substitutes || []).length > 0
+        ) {
           throw Object.assign(new Error('车队已有成员，不支持修改信息'), { status: 400 });
         }
         Object.assign(nextSquad, {
-          title: squadTitle,
+          title: nextSquadTitle,
           departDate: squadDepartDate,
           departTime: squadDepartTime,
           capacity: squadCapacity,
           note: squadNote,
           tags: squadTags
         });
+        syncSquadHistoryRecord(data, nextSquad);
         return { squad: normalizeSquad(nextSquad), viewerOpenid: user.openid };
       });
       ok(res, publicSquad(squad, viewerOpenid));
@@ -1074,10 +1184,21 @@ const server = http.createServer(async (req, res) => {
         const squadId = Number(squadMatch[1]);
         const squad = findSquad(data, squadId);
         if (!squad) throw Object.assign(new Error('车队不存在'), { status: 404 });
-        if (squad.creatorOpenid !== user.openid) throw Object.assign(new Error('只有发起人可以解散车队'), { status: 403 });
+        if (squad.creatorOpenid !== user.openid && !isAdmin(user)) {
+          throw Object.assign(new Error('只有发起人或管理员可以解散车队'), { status: 403 });
+        }
         if (isSquadDeparted(squad)) throw Object.assign(new Error('已发车车队不支持解散'), { status: 400 });
-        const snapshot = normalizeSquad({ ...squad, passengers: [...squad.passengers] });
+        const snapshot = normalizeSquad({
+          ...squad,
+          passengers: [...squad.passengers],
+          substitutes: [...(squad.substitutes || [])]
+        });
         const dataSnapshot = JSON.parse(JSON.stringify(data));
+        incrementMemberMonthlyStat(data, user, 'dismissed');
+        finalizeSquadHistoryRecord(data, snapshot, 'dismissed', Date.now(), {
+          reason: 'manual_dismissal',
+          finalizedByOpenid: user.openid
+        });
         data.squads = data.squads.filter((item) => item.id !== squadId);
         data.users.forEach((item) => {
           item.joinedSquadIds = (item.joinedSquadIds || []).filter((id) => id !== squadId);
@@ -1086,7 +1207,9 @@ const server = http.createServer(async (req, res) => {
         });
         return { dismissedSquad: snapshot, dataSnapshot, userOpenid: user.openid };
       });
-      dismissedSquad.passengers.filter((item) => item.openid !== userOpenid).forEach((item) => {
+      [...dismissedSquad.passengers, ...dismissedSquad.substitutes]
+        .filter((item) => item.openid !== userOpenid)
+        .forEach((item) => {
         notifyStatusChanged(dataSnapshot, item.openid, dismissedSquad, SUBSCRIBE_STATUS_PHRASES.dismissed);
       });
       ok(res, null);
@@ -1101,6 +1224,7 @@ const server = http.createServer(async (req, res) => {
       const nextGameId = gameId(body.gameId);
       const userRole = text(body.role || '', '角色', 16, { required: false });
       const userNote = text(body.note || '', '备注', 80, { required: false });
+      const joinAs = body.joinAs === 'substitute' ? 'substitute' : 'passenger';
       const requestedSubscriptionTemplateIds = subscriptionTemplateIds(
         body.subscriptionTemplateIds,
         SUBSCRIBE_TEMPLATE_ID_SET
@@ -1109,18 +1233,34 @@ const server = http.createServer(async (req, res) => {
         const user = requireActiveUser(req, data);
         const nextSquad = findSquad(data, Number(joinMatch[1]));
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
-        if (nextSquad.passengers.some((item) => item.openid === user.openid)) throw Object.assign(new Error('你已在车队中'), { status: 400 });
+        if (isRankedSquad(nextSquad) && !userRole) {
+          throw Object.assign(new Error('排位车请填写段位/位置'), { status: 400 });
+        }
+        const substitutes = Array.isArray(nextSquad.substitutes) ? nextSquad.substitutes : [];
+        const joinSeatError = getSquadJoinSeatError(nextSquad, user.openid, joinAs);
+        if (joinSeatError) throw Object.assign(new Error(joinSeatError), { status: 400 });
         if (isSquadDeparted(nextSquad)) throw Object.assign(new Error('车队已发车，不支持加入'), { status: 400 });
         const previousPassengerCount = nextSquad.passengers.length;
         user.nickname = nextNickname;
         user.gameId = nextGameId;
         syncUserProfileInSquads(data, user.openid, nextNickname, nextGameId);
-        nextSquad.passengers.push({ id: Date.now(), openid: user.openid, nickname: nextNickname, gameId: nextGameId, role: userRole, note: userNote || undefined });
+        const nextMember = {
+          id: Date.now(),
+          openid: user.openid,
+          nickname: nextNickname,
+          gameId: nextGameId,
+          role: userRole,
+          note: userNote || undefined
+        };
+        if (joinAs === 'substitute') substitutes.push(nextMember);
+        else nextSquad.passengers.push(nextMember);
+        nextSquad.substitutes = substitutes;
+        syncSquadHistoryRecord(data, nextSquad);
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), nextSquad.id]));
         addSubscriptionGrants(user, requestedSubscriptionTemplateIds, nextSquad.id, SUBSCRIBE_TEMPLATE_ID_SET);
         return {
           squad: normalizeSquad(nextSquad),
-          becameFull: shouldNotifySquadFull({
+          becameFull: joinAs === 'passenger' && shouldNotifySquadFull({
             previousCount: previousPassengerCount,
             nextCount: nextSquad.passengers.length,
             capacity: nextSquad.capacity
@@ -1130,7 +1270,11 @@ const server = http.createServer(async (req, res) => {
         };
       });
       if (becameFull) {
-        const recipients = Array.from(new Set(squad.passengers.map((passenger) => passenger.openid).filter(Boolean)));
+        const recipients = Array.from(new Set(
+          [...squad.passengers, ...squad.substitutes]
+            .map((passenger) => passenger.openid)
+            .filter(Boolean)
+        ));
         recipients.forEach((userOpenid) => {
           notifySquadFull(dataSnapshot, userOpenid, squad);
         });
@@ -1148,12 +1292,45 @@ const server = http.createServer(async (req, res) => {
         if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
         if (isSquadDeparted(nextSquad)) throw Object.assign(new Error('车队已发车，不支持退出'), { status: 400 });
         if (nextSquad.creatorOpenid === user.openid) throw Object.assign(new Error('发起人不能下车，请解散车队'), { status: 400 });
-        const passenger = nextSquad.passengers.find((item) => item.openid === user.openid);
+        const passenger = nextSquad.passengers.find((item) => item.openid === user.openid)
+          || (nextSquad.substitutes || []).find((item) => item.openid === user.openid);
         if (!passenger) throw Object.assign(new Error('你不在该车队中'), { status: 400 });
         nextSquad.passengers = nextSquad.passengers.filter((item) => item.openid !== user.openid);
+        nextSquad.substitutes = (nextSquad.substitutes || []).filter((item) => item.openid !== user.openid);
+        syncSquadHistoryRecord(data, nextSquad);
         user.joinedSquadIds = (user.joinedSquadIds || []).filter((id) => id !== nextSquad.id);
         user.subscriptionGrants = (user.subscriptionGrants || []).filter((grant) => grant.squadId !== nextSquad.id);
         return { squad: normalizeSquad(nextSquad), viewerOpenid: user.openid };
+      });
+      ok(res, publicSquad(squad, viewerOpenid));
+      return;
+    }
+
+    const removeMemberMatch = pathname.match(/^\/api\/squads\/(\d+)\/members\/(\d+)$/);
+    if (removeMemberMatch && req.method === 'DELETE') {
+      checkRateLimit(req, 'admin-write', 60, 60 * 1000);
+      const { squad, viewerOpenid } = await withWriteLock((data) => {
+        const admin = requireAdmin(req, data);
+        const nextSquad = findSquad(data, Number(removeMemberMatch[1]));
+        if (!nextSquad) throw Object.assign(new Error('车队不存在'), { status: 404 });
+        if (isSquadDeparted(nextSquad)) throw Object.assign(new Error('已发车车队不支持删除成员'), { status: 400 });
+        const memberId = Number(removeMemberMatch[2]);
+        const member = [...nextSquad.passengers, ...(nextSquad.substitutes || [])]
+          .find((item) => Number(item.id) === memberId);
+        if (!member) throw Object.assign(new Error('成员不存在'), { status: 404 });
+        if (isProtectedSquadLeader(nextSquad, member)) {
+          throw Object.assign(new Error('不能删除车头'), { status: 400 });
+        }
+        nextSquad.passengers = nextSquad.passengers.filter((item) => Number(item.id) !== memberId);
+        nextSquad.substitutes = (nextSquad.substitutes || []).filter((item) => Number(item.id) !== memberId);
+        syncSquadHistoryRecord(data, nextSquad);
+        const removedUser = data.users.find((item) => item.openid === member.openid);
+        if (removedUser) {
+          removedUser.joinedSquadIds = (removedUser.joinedSquadIds || []).filter((id) => id !== nextSquad.id);
+          removedUser.subscriptionGrants = (removedUser.subscriptionGrants || [])
+            .filter((grant) => grant.squadId !== nextSquad.id);
+        }
+        return { squad: normalizeSquad(nextSquad), viewerOpenid: admin.openid };
       });
       ok(res, publicSquad(squad, viewerOpenid));
       return;
@@ -1171,18 +1348,23 @@ const server = http.createServer(async (req, res) => {
         const user = requireActiveUser(req, data);
         const squad = findSquad(data, Number(passengerMeMatch[1]));
         if (!squad) throw Object.assign(new Error('车队不存在'), { status: 404 });
+        if (isRankedSquad(squad) && !nextRole) {
+          throw Object.assign(new Error('排位车请填写段位/位置'), { status: 400 });
+        }
         if (isSquadDeparted(squad)) throw Object.assign(new Error('车队已发车，不支持修改上车资料'), { status: 400 });
-        if (!squad.passengers.some((passenger) => passenger.openid === user.openid)) {
+        if (![...squad.passengers, ...(squad.substitutes || [])].some((passenger) => passenger.openid === user.openid)) {
           throw Object.assign(new Error('你不在该车队中'), { status: 403 });
         }
 
         user.nickname = nextNickname;
         user.gameId = nextGameId;
         syncUserProfileInSquads(data, user.openid, nextNickname, nextGameId);
-        const passenger = squad.passengers.find((item) => item.openid === user.openid);
+        const passenger = squad.passengers.find((item) => item.openid === user.openid)
+          || (squad.substitutes || []).find((item) => item.openid === user.openid);
         passenger.role = nextRole;
         if (nextNote) passenger.note = nextNote;
         else delete passenger.note;
+        syncSquadHistoryRecord(data, squad);
 
         return {
           user: publicUser(user),

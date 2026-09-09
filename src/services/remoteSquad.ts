@@ -10,6 +10,7 @@ const normalizeStatus = (squad: Pick<Squad, 'departDate' | 'departTime'>, status
 
 const normalizeSquad = (squad: Squad): Squad => {
   const passengers = Array.isArray(squad.passengers) ? squad.passengers : [];
+  const substitutes = Array.isArray(squad.substitutes) ? squad.substitutes : [];
   const tags = Array.isArray(squad.tags) ? squad.tags : [];
   const capacity = Number(squad.capacity || 5);
 
@@ -18,6 +19,7 @@ const normalizeSquad = (squad: Squad): Squad => {
     capacity,
     tags,
     passengers,
+    substitutes,
     title: squad.title || '未命名车队',
     code: squad.code || '自定义车队',
     creatorName: squad.creatorName || '未知发起人',
@@ -87,6 +89,10 @@ export const joinRemoteSquad = async (squadId: number, input: JoinSquadInput): P
 
 export const leaveRemoteSquad = async (squadId: number): Promise<Squad> => (
   normalizeSquad(await request<Squad>(`/api/squads/${squadId}/leave`, 'POST'))
+);
+
+export const removeRemoteSquadMember = async (squadId: number, memberId: number): Promise<Squad> => (
+  normalizeSquad(await request<Squad>(`/api/squads/${squadId}/members/${memberId}`, 'DELETE'))
 );
 
 export const updateRemotePassengerInfo = async (squadId: number, input: UpdatePassengerInfoInput): Promise<RemotePassengerInfoResult> => {

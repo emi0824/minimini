@@ -15,6 +15,7 @@ interface RequestOptions {
 }
 
 const TOKEN_KEY = 'gangwa_auth_token';
+const REQUEST_TIMEOUT_MS = 10000;
 const showRequestLoading = () => {
   Taro.showLoading({ title: '加载中', mask: true });
 };
@@ -25,6 +26,7 @@ const hideRequestLoading = () => {
 
 const getRequestErrorMessage = (error: unknown) => {
   const errMsg = error && typeof error === 'object' && 'errMsg' in error && typeof error.errMsg === 'string' ? error.errMsg : '';
+  if (errMsg.toLowerCase().includes('timeout')) return '网络请求超时，请重试';
   if (errMsg.includes('url not in domain list') || errMsg.includes('domain list')) return '后端域名未配置到微信合法域名';
   if (errMsg.includes('fail') && API_BASE_URL.startsWith('http://')) return '真机预览暂不支持 HTTP IP 后端';
   if (error instanceof Error && error.message) return error.message;
@@ -48,6 +50,7 @@ export const request = async <T>(path: string, method: RequestMethod = 'GET', da
       url,
       method,
       data,
+      timeout: REQUEST_TIMEOUT_MS,
       header: {
         'content-type': 'application/json',
         ...(token && !options.skipAuth ? { Authorization: `Bearer ${token}` } : {})

@@ -10,15 +10,11 @@ import {
   GroupBindingState,
   bindWechatGroup,
   cacheCurrentShareTicket,
-  demoteAdminUser,
-  disableUser,
-  enableUser,
   getAccessErrorMessage,
   getAccessState,
   getAdminUsers,
   getCachedAccessState,
   getGroupBindingState,
-  promoteUserToAdmin,
   unbindWechatGroup,
   verifyWechatGroupAccess
 } from '@/services/accessControl';
@@ -29,10 +25,17 @@ import styles from './index.module.scss';
 
 interface MinePageProps {
   active?: boolean;
+  guestMode?: boolean;
   refreshSignal?: number;
+  onGuestAuthorized?: () => void;
 }
 
-const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 }) => {
+const MinePage: React.FC<MinePageProps> = ({
+  active = true,
+  guestMode = false,
+  refreshSignal = 0,
+  onGuestAuthorized
+}) => {
   const { version } = useFocusRefresh();
   const [currentUser, setCurrentUser] = useState<UserProfile>(() => getCurrentUser());
   const [nickname, setNickname] = useState(currentUser.nickname === '未命名成员' ? '' : currentUser.nickname);
@@ -42,17 +45,19 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
   const [accessState, setAccessState] = useState<AccessState | undefined>(() => (hasAuthSession() ? getCachedAccessState() : undefined));
   const [adminUsers, setAdminUsers] = useState<UserProfile[]>([]);
   const [groupBinding, setGroupBinding] = useState<GroupBindingState | undefined>();
+  const [accessCheckError, setAccessCheckError] = useState('');
   const refreshSeqRef = useRef(0);
 
   useLoad((options) => {
     Taro.showShareMenu({ withShareTicket: true }).catch(() => undefined);
-    cacheCurrentShareTicket(String(options?.shareTicket || ''));
+    if (!guestMode) cacheCurrentShareTicket(String(options?.shareTicket || ''));
   });
 
   const refreshAccessState = useCallback(async () => {
     const refreshSeq = refreshSeqRef.current + 1;
     refreshSeqRef.current = refreshSeq;
     const isLatestRefresh = () => refreshSeqRef.current === refreshSeq;
+    setAccessCheckError('');
     try {
       const state = await getAccessState();
       if (!isLatestRefresh()) return;
@@ -95,11 +100,14 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       }
     } catch (error) {
       console.info('[Mine] access state skipped', error);
+      if (!isLatestRefresh()) return;
+      setSquads([]);
+      setAccessCheckError(getAccessErrorMessage(error, '准入状态检查失败，请重试'));
     }
   }, []);
 
   useEffect(() => {
-    if (!active) return;
+    if (!active || guestMode) return;
 
     const hasSession = hasAuthSession();
     setIsAuthorized(hasSession);
@@ -115,21 +123,24 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     setGameId(cachedUser.gameId || '');
     setAccessState(getCachedAccessState());
     refreshAccessState();
-  }, [active, refreshAccessState, refreshSignal, version]);
+  }, [active, guestMode, refreshAccessState, refreshSignal, version]);
 
   const created = squads.filter((item) => Boolean(item.isCreator) || item.creatorOpenid === currentUser.openid);
   const joined = squads.filter((item) => {
     const isCreator = Boolean(item.isCreator) || item.creatorOpenid === currentUser.openid;
-    const isPassenger = Boolean(item.isJoined) || item.passengers.some((passenger) => passenger.openid === currentUser.openid);
+    const isPassenger = Boolean(item.isJoined)
+      || [...item.passengers, ...(item.substitutes || [])].some((passenger) => passenger.openid === currentUser.openid);
     return isPassenger && !isCreator;
   });
   const accessBlocked = accessState?.isDisabled || accessState?.needsGroupBinding || accessState?.needsGroupVerify;
   const accessDescription = accessState?.isDisabled
     ? '你的使用权限已被管理员移除。如需恢复，请联系群管理员确认。'
     : accessState?.message || '本小程序仅限指定车队群成员使用。请从群内分享的小程序卡片进入，完成成员验证后即可使用。';
-  const canViewMine = isAuthorized && accessState && !accessBlocked;
+  const canViewMine = isAuthorized && accessState && !accessBlocked && !accessCheckError;
   const accessOverlayTitle = !isAuthorized
     ? '需要授权微信身份'
+    : accessCheckError
+      ? '验证暂时失败'
     : !accessState
       ? '正在验证访问权限'
       : accessState.isDisabled
@@ -139,13 +150,15 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
           : '需要完成微信群验证';
   const accessOverlayDesc = !isAuthorized
     ? '请先授权微信身份。管理员授权后可直接进入；普通成员需从准入微信群卡片进入完成验证。'
+    : accessCheckError
+      ? accessCheckError
     : !accessState
       ? '正在检查你的登录和准入状态...'
       : accessDescription;
   const accessOverlayButtonText = !isAuthorized ? '授权并继续' : '授权并验证';
   const authenticatedUser = accessState?.user || currentUser;
   const manageableUsers = adminUsers.filter((user) => user.openid !== authenticatedUser.openid && user.nickname !== '未命名成员');
-  const canManageAdminRole = accessState?.isRootAdmin === true;
+  const disabledUserCount = manageableUsers.filter((user) => user.disabled).length;
 
   const openDetail = (id: number) => {
     Taro.navigateTo({ url: `/pages/detail/index?id=${id}` });
@@ -156,6 +169,15 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
       await ensureAuthenticatedUser(nickname.trim() || currentUser.nickname);
       setIsAuthorized(true);
       await refreshAccessState();
+    } catch (error) {
+      Taro.showToast({ title: error instanceof Error ? error.message : '授权失败', icon: 'none' });
+    }
+  };
+
+  const handleGuestAuthorize = async () => {
+    try {
+      await ensureAuthenticatedUser();
+      onGuestAuthorized?.();
     } catch (error) {
       Taro.showToast({ title: error instanceof Error ? error.message : '授权失败', icon: 'none' });
     }
@@ -214,64 +236,44 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
     }
   };
 
-  const handleRoleAction = (user: UserProfile) => {
-    const isDemote = user.role === 'admin';
-    console.info('[Mine] role action tap', { openid: user.openid, nickname: user.nickname, isDemote });
-    Taro.showModal({
-      title: isDemote ? '取消管理员' : '设置管理员',
-      content: isDemote
-        ? `确认取消 ${user.nickname} 的管理员身份？取消后该成员将按普通成员准入规则使用。`
-        : `确认将 ${user.nickname} 设置为管理员？设置后该成员可管理成员权限和绑定准入微信群。`,
-      confirmText: isDemote ? '取消' : '设置',
-      success: async (res) => {
-        console.info('[Mine] role modal success', res);
-        if (!res.confirm) return;
-        try {
-          if (isDemote) {
-            await demoteAdminUser(user.openid);
-          } else {
-            await promoteUserToAdmin(user.openid);
-          }
-          setAdminUsers(await getAdminUsers());
-          await showSuccessToast(isDemote ? '已取消管理员' : '已设为管理员');
-        } catch (error) {
-          Taro.showToast({ title: error instanceof Error ? error.message : '操作失败', icon: 'none' });
-        }
-      },
-      fail: (error) => {
-        console.error('[Mine] role modal failed', error);
-        Taro.showToast({ title: '弹窗打开失败', icon: 'none' });
-      }
-    });
-  };
-
-  const handleToggleUser = (user: UserProfile) => {
-    Taro.showModal({
-      title: user.disabled ? '恢复成员权限' : '禁用成员权限',
-      content: user.disabled ? '确认恢复该成员权限？' : '确认禁用该成员？禁用后该成员将无法创建、加入、退出车队。',
-      confirmText: user.disabled ? '确认恢复' : '确认禁用',
-      success: async (res) => {
-        if (!res.confirm) return;
-        try {
-          if (user.disabled) {
-            await enableUser(user.openid);
-          } else {
-            await disableUser(user.openid, '管理员禁用');
-          }
-          setAdminUsers(await getAdminUsers());
-          await showSuccessToast(user.disabled ? '已恢复成员' : '已禁用成员');
-        } catch (error) {
-          Taro.showToast({ title: error instanceof Error ? error.message : '操作失败', icon: 'none' });
-        }
-      }
-    });
-  };
-
   useShareAppMessage(() => ({
     title: '港瓦夕阳红车队集合',
-    path: '/pages/index/index',
+    path: guestMode ? '/pages/index/index?guest=1' : '/pages/index/index',
     imageUrl: shareCommonImage
   }));
+
+  if (guestMode) {
+    return (
+      <View className={styles.page}>
+        <View className={styles.guestNotice}>目前为游客模式，授权后可进入成员验证</View>
+
+        <View className={styles.guestProfileCard}>
+          <Text className={styles.kicker}>游客身份</Text>
+          <Text className={styles.nickname}>尚未授权微信身份</Text>
+          <Text className={styles.guestDescription}>
+            你正在使用独立的本地演示空间，固定昵称为“游客玩家”，不会读取或写入真实车队。
+          </Text>
+          <Button className={styles.editButton} onClick={handleGuestAuthorize}>授权微信身份并继续</Button>
+          <Text className={styles.guestPrivacyHint}>仅在你主动确认后进行微信登录；取消授权仍可继续游客浏览。</Text>
+        </View>
+
+        <View className={styles.section}>
+          <Text className={styles.sectionTitle}>游客可体验</Text>
+          <Text className={styles.guestFeature}>浏览演示车队大厅</Text>
+          <Text className={styles.guestFeature}>查看车队时间、要求与虚拟成员信息</Text>
+          <Text className={styles.guestFeature}>创建、加入正式位或替补、退出及解散车队</Text>
+          <Text className={styles.guestFeature}>使用日期筛选查看演示数据</Text>
+        </View>
+
+        <View className={styles.section}>
+          <Text className={styles.sectionTitle}>成员功能</Text>
+          <Text className={styles.guestDescription}>
+            游客操作仅在本次体验内有效。创建、加入、退出及管理真实车队，需要授权微信身份，并从已绑定微信群的小程序卡片进入完成验证。
+          </Text>
+        </View>
+      </View>
+    );
+  }
 
   return (
     <View className={styles.page}>
@@ -340,6 +342,28 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
 
       {accessState?.isAdmin && (
         <View className={styles.section}>
+          <Text className={styles.sectionTitle}>后台管理</Text>
+          <View className={styles.row} onClick={() => Taro.navigateTo({ url: '/pages/admin-members/index' })}>
+            <View>
+              <Text className={styles.rowTitle}>成员管理</Text>
+              <Text className={styles.rowMeta}>
+                共 {manageableUsers.length} 名可管理成员{disabledUserCount > 0 ? ` · ${disabledUserCount} 名已禁用` : ''}
+              </Text>
+            </View>
+            <Text className={styles.rowAction}>进入</Text>
+          </View>
+          <View className={styles.row} onClick={() => Taro.navigateTo({ url: '/pages/admin-stats/index' })}>
+            <View>
+              <Text className={styles.rowTitle}>成员月度统计</Text>
+              <Text className={styles.rowMeta}>按月份查看创建、加入与解散车队次数</Text>
+            </View>
+            <Text className={styles.rowAction}>进入</Text>
+          </View>
+        </View>
+      )}
+
+      {accessState?.isAdmin && (
+        <View className={styles.section}>
           <View className={styles.messageHeader}>
             <Text className={styles.sectionTitle}>准入微信群绑定</Text>
             <Text className={groupBinding?.isBound ? styles.messageStatusOn : styles.messageStatusOff}>{groupBinding?.isBound ? '已绑定' : '未绑定'}</Text>
@@ -367,28 +391,6 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
         </View>
       )}
 
-      {accessState?.isAdmin && (
-        <View className={styles.section}>
-          <Text className={styles.sectionTitle}>成员权限管理</Text>
-          {manageableUsers.map((user) => (
-            <View className={styles.row} key={user.openid}>
-              <View>
-                <Text className={styles.rowTitle}>{user.nickname}</Text>
-                <Text className={styles.rowMeta}>{user.role === 'admin' ? '管理员' : '普通成员'} · 微信身份：已授权</Text>
-                <Text className={styles.rowMeta}>{user.disabled ? `已禁用 · ${user.disabledReason || '无原因'}` : '可使用'}</Text>
-              </View>
-              <View className={styles.rowActions}>
-                {canManageAdminRole && user.openid !== authenticatedUser.openid && (
-                  <Button className={styles.rowAction} onClick={() => handleRoleAction(user)}>{user.role === 'admin' ? '取消管理员' : '设为管理员'}</Button>
-                )}
-                <Button className={styles.rowAction} onClick={() => handleToggleUser(user)}>{user.disabled ? '恢复' : '禁用'}</Button>
-              </View>
-            </View>
-          ))}
-          {manageableUsers.length === 0 && <Text className={styles.rowMeta}>暂无可管理成员</Text>}
-        </View>
-      )}
-
       </View>
 
       {!canViewMine && (
@@ -396,7 +398,11 @@ const MinePage: React.FC<MinePageProps> = ({ active = true, refreshSignal = 0 })
           <View className={styles.accessModal}>
             <Text className={styles.accessTitle}>{accessOverlayTitle}</Text>
             <Text className={styles.accessDesc}>{accessOverlayDesc}</Text>
-            {(!isAuthorized || accessState?.needsGroupVerify) && <Button className={styles.editButton} onClick={handleAuthorizeAndCheck}>{accessOverlayButtonText}</Button>}
+            {(!isAuthorized || Boolean(accessCheckError) || accessState?.needsGroupVerify) && (
+              <Button className={styles.editButton} onClick={handleAuthorizeAndCheck}>
+                {accessCheckError ? '重新验证' : accessOverlayButtonText}
+              </Button>
+            )}
           </View>
         </View>
       )}

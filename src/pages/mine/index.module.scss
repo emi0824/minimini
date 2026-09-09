@@ -22,6 +22,7 @@
 }
 
 .profileCard,
+.guestProfileCard,
 .section,
 .accessBlockedCard {
   border: 1rpx solid $color-border;
@@ -31,6 +32,61 @@
 
 .profileCard {
   padding: 28rpx 24rpx;
+}
+
+.guestProfileCard {
+  padding: 32rpx 24rpx 28rpx;
+}
+
+.guestNotice {
+  margin: -24rpx (-$page-padding) 24rpx;
+  padding: 18rpx $page-padding;
+  color: $color-text-primary;
+  font-size: 24rpx;
+  font-weight: $font-weight-bold;
+  line-height: 1.5;
+  text-align: center;
+  background: rgba(255, 70, 85, 0.18);
+  border-bottom: 1rpx solid rgba(255, 70, 85, 0.38);
+}
+
+.guestDescription,
+.guestPrivacyHint,
+.guestFeature {
+  display: block;
+}
+
+.guestDescription {
+  margin-top: 18rpx;
+  color: $color-text-secondary;
+  font-size: 25rpx;
+  line-height: 1.7;
+}
+
+.guestPrivacyHint {
+  margin-top: 16rpx;
+  color: $color-text-tertiary;
+  font-size: 21rpx;
+  line-height: 1.6;
+}
+
+.guestFeature {
+  position: relative;
+  padding: 14rpx 0 14rpx 28rpx;
+  color: $color-text-secondary;
+  font-size: 24rpx;
+  line-height: 1.5;
+  border-top: 1rpx solid rgba(236, 232, 225, 0.08);
+
+  &::before {
+    content: '';
+    position: absolute;
+    left: 4rpx;
+    top: 28rpx;
+    width: 8rpx;
+    height: 8rpx;
+    background: $color-primary;
+  }
 }
 
 .kicker,
@@ -189,14 +245,6 @@
   margin-top: 6rpx;
   color: $color-text-tertiary;
   font-size: 22rpx;
-}
-
-.rowActions {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 12rpx;
-  margin-left: 20rpx;
 }
 
 .rowAction {

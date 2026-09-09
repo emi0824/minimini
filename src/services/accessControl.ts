@@ -22,6 +22,22 @@ export interface GroupBindingState {
   boundBy: string;
 }
 
+export interface MemberMonthlyStat {
+  openid: string;
+  nickname: string;
+  createdCount: number;
+  joinedCount: number;
+  substituteCount: number;
+  dismissedCount: number;
+  totalCount: number;
+}
+
+export interface MemberMonthlyStatsResult {
+  startMonth: string;
+  endMonth: string;
+  members: MemberMonthlyStat[];
+}
+
 const isWeb = () => Taro.getEnv() === Taro.ENV_TYPE.WEB;
 const SHARE_TICKET_KEY = 'gangwa_latest_share_ticket';
 const SHARE_TICKET_TTL = 5 * 60 * 1000;
@@ -209,6 +225,12 @@ export const getGroupBindingState = () => request<GroupBindingState>('/api/admin
 export const unbindWechatGroup = () => request<GroupBindingState>('/api/admin/group/unbind', 'POST');
 
 export const getAdminUsers = () => request<UserProfile[]>('/api/admin/users');
+
+export const getMemberMonthlyStats = (startMonth: string, endMonth: string) => (
+  request<MemberMonthlyStatsResult>(
+    `/api/admin/stats/members?startMonth=${encodeURIComponent(startMonth)}&endMonth=${encodeURIComponent(endMonth)}`
+  )
+);
 
 export const disableUser = (openid: string, reason: string) => (
   request<UserProfile>(`/api/admin/users/${encodeURIComponent(openid)}/disable`, 'POST', { reason })

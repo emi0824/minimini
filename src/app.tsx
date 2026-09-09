@@ -12,16 +12,13 @@ function App(props) {
 
     if (Taro.getEnv() !== Taro.ENV_TYPE.WEAPP) return;
     const updateManager = Taro.getUpdateManager();
+    updateManager.onCheckForUpdate((result) => {
+      console.info('[AppUpdate] check completed', { hasUpdate: result.hasUpdate });
+    });
     updateManager.onUpdateReady(() => {
-      Taro.showModal({
-        title: '发现新版本',
-        content: '新版本已准备好，需要重启小程序完成更新。',
-        showCancel: false,
-        confirmText: '立即更新',
-        success: (result) => {
-          if (result.confirm) updateManager.applyUpdate();
-        }
-      });
+      console.info('[AppUpdate] new version is ready, applying update');
+      Taro.showLoading({ title: '正在更新版本', mask: true });
+      updateManager.applyUpdate();
     });
     updateManager.onUpdateFailed(() => {
       Taro.showToast({
