@@ -11,16 +11,20 @@ const {
   buildSquadFullMessage,
   captureDepartedSquadSnapshots,
   clearGroupScopedData,
+  finalizeSquadHistoryRecord,
   getBeijingMonth,
   getMemberMonthlyStats,
   getSquadJoinSeatError,
   getSquadTitleLength,
+  getTodayRiderCount,
   incrementMemberMonthlyStat,
   isNearbyRecruitingSquad,
   isProtectedSquadLeader,
   isValidGroupVerification,
   normalizeMemberStatsData,
   normalizeGroupVerificationAudits,
+  normalizeSquadHistoryData,
+  syncSquadHistoryRecord,
   shouldNotifySquadFull
 } = require('./rules');
 const {
@@ -121,6 +125,7 @@ const sessionKeyCache = new Map();
 const initialData = {
   users: [],
   memberMonthlyStats: {},
+  squadHistory: {},
   memberStatsConfig: {
     substituteStartedAt: Date.now()
   },
@@ -222,6 +227,7 @@ const readData = () => {
     data.memberMonthlyStats = {};
     changed = true;
   }
+  if (normalizeSquadHistoryData(data)) changed = true;
   if (normalizeMemberStatsData(data)) changed = true;
   if (normalizeGroupVerificationAudits(data)) changed = true;
   data.users.forEach((user) => {
@@ -646,16 +652,23 @@ const requireRootAdmin = (req, data) => {
 
 const syncUserProfileInSquads = (data, userOpenid, nextNickname, nextGameId) => {
   data.squads.forEach((squad) => {
+    let changed = false;
     if (squad.creatorOpenid === userOpenid) {
       squad.creatorName = nextNickname;
       squad.creatorGameId = nextGameId;
+      changed = true;
     }
-    squad.passengers = squad.passengers.map((passenger) => (
-      passenger.openid === userOpenid ? { ...passenger, nickname: nextNickname, gameId: nextGameId } : passenger
-    ));
-    squad.substitutes = (squad.substitutes || []).map((passenger) => (
-      passenger.openid === userOpenid ? { ...passenger, nickname: nextNickname, gameId: nextGameId } : passenger
-    ));
+    squad.passengers = squad.passengers.map((passenger) => {
+      if (passenger.openid !== userOpenid) return passenger;
+      changed = true;
+      return { ...passenger, nickname: nextNickname, gameId: nextGameId };
+    });
+    squad.substitutes = (squad.substitutes || []).map((passenger) => {
+      if (passenger.openid !== userOpenid) return passenger;
+      changed = true;
+      return { ...passenger, nickname: nextNickname, gameId: nextGameId };
+    });
+    if (changed) syncSquadHistoryRecord(data, squad);
   });
 };
 
@@ -850,6 +863,7 @@ const server = http.createServer(async (req, res) => {
       const user = requireActiveUser(req, data);
       ok(res, {
         user: publicUserWithAccess(data, user),
+        todayRiderCount: getTodayRiderCount(data.squads, getBeijingDate()),
         squads: sortSquadsSmart(data.squads).map((squad) => publicSquad(squad, user.openid))
       });
       return;
@@ -1106,6 +1120,7 @@ const server = http.createServer(async (req, res) => {
           passengers: [{ id: createdAt, openid: user.openid, nickname: user.nickname, gameId: user.gameId, role: '队长', isLeader: true }]
         });
         data.squads.unshift(nextSquad);
+        syncSquadHistoryRecord(data, nextSquad, createdAt);
         user.createdSquadIds = Array.from(new Set([...(user.createdSquadIds || []), id]));
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), id]));
         addSubscriptionGrants(user, requestedSubscriptionTemplateIds, id, SUBSCRIBE_TEMPLATE_ID_SET);
@@ -1157,6 +1172,7 @@ const server = http.createServer(async (req, res) => {
           note: squadNote,
           tags: squadTags
         });
+        syncSquadHistoryRecord(data, nextSquad);
         return { squad: normalizeSquad(nextSquad), viewerOpenid: user.openid };
       });
       ok(res, publicSquad(squad, viewerOpenid));
@@ -1181,6 +1197,10 @@ const server = http.createServer(async (req, res) => {
         });
         const dataSnapshot = JSON.parse(JSON.stringify(data));
         incrementMemberMonthlyStat(data, user, 'dismissed');
+        finalizeSquadHistoryRecord(data, snapshot, 'dismissed', Date.now(), {
+          reason: 'manual_dismissal',
+          finalizedByOpenid: user.openid
+        });
         data.squads = data.squads.filter((item) => item.id !== squadId);
         data.users.forEach((item) => {
           item.joinedSquadIds = (item.joinedSquadIds || []).filter((id) => id !== squadId);
@@ -1234,6 +1254,7 @@ const server = http.createServer(async (req, res) => {
         if (joinAs === 'substitute') substitutes.push(nextMember);
         else nextSquad.passengers.push(nextMember);
         nextSquad.substitutes = substitutes;
+        syncSquadHistoryRecord(data, nextSquad);
         user.joinedSquadIds = Array.from(new Set([...(user.joinedSquadIds || []), nextSquad.id]));
         addSubscriptionGrants(user, requestedSubscriptionTemplateIds, nextSquad.id, SUBSCRIBE_TEMPLATE_ID_SET);
         return {
@@ -1275,6 +1296,7 @@ const server = http.createServer(async (req, res) => {
         if (!passenger) throw Object.assign(new Error('你不在该车队中'), { status: 400 });
         nextSquad.passengers = nextSquad.passengers.filter((item) => item.openid !== user.openid);
         nextSquad.substitutes = (nextSquad.substitutes || []).filter((item) => item.openid !== user.openid);
+        syncSquadHistoryRecord(data, nextSquad);
         user.joinedSquadIds = (user.joinedSquadIds || []).filter((id) => id !== nextSquad.id);
         user.subscriptionGrants = (user.subscriptionGrants || []).filter((grant) => grant.squadId !== nextSquad.id);
         return { squad: normalizeSquad(nextSquad), viewerOpenid: user.openid };
@@ -1300,6 +1322,7 @@ const server = http.createServer(async (req, res) => {
         }
         nextSquad.passengers = nextSquad.passengers.filter((item) => Number(item.id) !== memberId);
         nextSquad.substitutes = (nextSquad.substitutes || []).filter((item) => Number(item.id) !== memberId);
+        syncSquadHistoryRecord(data, nextSquad);
         const removedUser = data.users.find((item) => item.openid === member.openid);
         if (removedUser) {
           removedUser.joinedSquadIds = (removedUser.joinedSquadIds || []).filter((id) => id !== nextSquad.id);
@@ -1337,6 +1360,7 @@ const server = http.createServer(async (req, res) => {
         passenger.role = nextRole;
         if (nextNote) passenger.note = nextNote;
         else delete passenger.note;
+        syncSquadHistoryRecord(data, squad);
 
         return {
           user: publicUser(user),
